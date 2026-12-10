@@ -177,7 +177,17 @@ function describeRule(rule) {
   if (P.count === 1) return `한 번 · ${one}`;
   let times = P.times.map((t) => P.dt.valueOf() * 0 + t);
   if (P.freq === 'DAILY' && P.setpos) times = applySetpos(times, P.setpos);
-  const ts = times.map((t) => `${pad(Math.floor(t / 60))}:${pad(t % 60)}`).join('·');
+  let ts = times.map((t) => `${pad(Math.floor(t / 60))}:${pad(t % 60)}`).join("·");
+  if (times.length > 6) {
+    const mins = [...new Set(times.map((t) => t % 60))].sort((x, y) => x - y);
+    const hrs = [...new Set(times.map((t) => Math.floor(t / 60)))].sort((x, y) => x - y);
+    const gap = 60 / mins.length;
+    if (Number.isInteger(gap) && mins.every((m, i) => m === mins[0] + i * gap)) {
+      const rg = []; let s = hrs[0], p = hrs[0];
+      for (const h of hrs.slice(1).concat([null])) { if (h === p + 1) { p = h; continue; } rg.push(s === p ? `${s}시` : `${s}~${p}시`); s = p = h; }
+      ts = `${gap}분마다 (${rg.join(", ")})`;
+    }
+  }
   let base = '';
   if (P.freq === 'DAILY') base = P.iv > 1 ? `${P.iv}일마다` : '매일';
   else if (P.freq === 'WEEKLY') base = `${P.iv > 1 ? P.iv + '주마다' : '매주'} ${(P.byday || [{ wd: P.dt.getUTCDay() }]).map((b) => WDK[b.wd]).join('·')}`;
