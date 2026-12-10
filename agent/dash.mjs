@@ -20,7 +20,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.ADASH_CONFIG || path.join(HERE, 'config.json');
 const STATE_PATH = path.join(HERE, 'state.json');
@@ -390,7 +390,7 @@ async function gh(method, url, body) {
       continue;
     }
     const txt = await res.text();
-    if ((res.status === 502 || res.status === 503) && attempt < 2) { await new Promise((r) => setTimeout(r, 2000)); continue; }
+    if ((res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2) { await new Promise((r) => setTimeout(r, 1500 * (attempt + 1) + Math.random() * 1000)); continue; }
     return { status: res.status, json: parseJson(txt, null), txt };
   }
 }
@@ -404,17 +404,28 @@ async function getFile(p) {
   return { sha: r.json.sha, text: Buffer.from(r.json.content || '', 'base64').toString('utf8') };
 }
 
+// 2026-12-11: 맥미니·맥북·화면이 같은 브랜치에 동시에 커밋하면 409 "is at X but expected Y"(브랜치 경합)나 500이 난다.
+// 그때는 잠깐 쉬고 같은 내용으로 다시 시도하고, 파일 sha가 달라진 경우만 새 sha를 받아 다시 쓴다.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function putFile(p, text, message, sha) {
   const body = { message, content: Buffer.from(text, 'utf8').toString('base64'), branch: cfg.branch };
   if (sha) body.sha = sha;
-  let r = await gh('PUT', repoUrl(`/contents/${enc(p)}`), body);
-  if (r.status === 409 || r.status === 422) {
-    const cur = await getFile(p);
-    if (cur) body.sha = cur.sha; else delete body.sha;
+  let r;
+  for (let i = 0; i < 7; i++) {
     r = await gh('PUT', repoUrl(`/contents/${enc(p)}`), body);
+    if (r.status === 200 || r.status === 201) return r.json.content.sha;
+    const msg = (r.json && r.json.message) || r.txt || '';
+    if (r.status === 409 && /but expected/i.test(msg)) { await sleep(Math.min(8000, 600 * 2 ** i) + Math.random() * 1200); continue; }
+    if (r.status >= 500 || r.status === 429) { await sleep(Math.min(8000, 800 * 2 ** i) + Math.random() * 1200); continue; }
+    if (r.status === 409 || r.status === 422) {
+      const cur = await getFile(p);
+      if (cur) body.sha = cur.sha; else delete body.sha;
+      await sleep(300 + Math.random() * 500);
+      continue;
+    }
+    break;
   }
-  if (r.status !== 200 && r.status !== 201) throw new Error(`올리기 실패 ${p}: ${r.status} ${r.txt.slice(0, 200)}`);
-  return r.json.content.sha;
+  throw new Error(`올리기 실패 ${p}: ${r.status} ${(r.txt || '').slice(0, 200)}`);
 }
 
 // 자기 기기 파일만 덮어씀: status/<기기>.json, logs/<기기>/*.json
@@ -438,7 +449,32 @@ async function runCollect(args) {
     if (Date.now() - st0.mtimeMs < 5 * 60e3) { if (!quiet) console.log("다른 수집이 진행 중이라 이번엔 건너뜀"); return; }
   } catch {}
   fs.writeFileSync(lockPath, String(process.pid));
-  try { await runCollectInner(args, quiet); } finally { try { fs.unlinkSync(lockPath); } catch {} }
+  try {
+    // 2026-12-11: 기기마다 올리는 때를 어긋나게(맥미니 0~10초, 그 밖 기기 30~40초) 해서 같은 순간 커밋이 겹치지 않게.
+    if (quiet) await sleep(((cfg.machine === 'mini' ? 0 : 30) + Math.random() * 10) * 1000);
+    if (quiet) await selfUpdate();
+    await runCollectInner(args, quiet);
+  } finally { try { fs.unlinkSync(lockPath); } catch {} }
+}
+
+// 공개 저장소의 최신 수집기로 한 시간에 한 번 스스로 바꿈(맥북처럼 따로 내려받은 기기도 고친 내용을 받게). config.json에 "autoUpdate": false면 하지 않음.
+async function selfUpdate() {
+  if (cfg.autoUpdate === false) return;
+  const st = readJson(STATE_PATH, {});
+  if (st.lastUpdateCheck && Date.now() - st.lastUpdateCheck < 3600e3) return;
+  st.lastUpdateCheck = Date.now(); writeJson(STATE_PATH, st);
+  try {
+    const r = await fetch('https://raw.githubusercontent.com/sharpen2025/aside-dashboard/main/agent/dash.mjs', { signal: AbortSignal.timeout(15000), cache: 'no-store' });
+    if (!r.ok) return;
+    const t = await r.text();
+    const m = t.match(/const VERSION = '([\d.]+)'/);
+    if (!m || !t.includes('async function runCollect')) return;
+    const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+    if (!newer(m[1], VERSION)) return;
+    const me = fileURLToPath(import.meta.url);
+    fs.writeFileSync(me + '.new', t); fs.copyFileSync(me, me + '.prev'); fs.renameSync(me + '.new', me);
+    console.log(`수집기 새 버전으로 바꿈: ${VERSION} → ${m[1]} (다음 회차부터 적용)`);
+  } catch {}
 }
 
 async function runCollectInner(args, quiet) {
@@ -457,12 +493,13 @@ async function runCollectInner(args, quiet) {
     console.log(`DRY 저장: 루틴 ${status.routines.length}개, 실행/대기 ${status.active.length}건, 기록 ${logs.length}일치 → ${dryDir}`);
     return;
   }
-  let pushedCount = 0;
-  if (await pushOwned(`status/${cfg.machine}.json`, statusText, `상태 ${cfg.label}`, statusCmp, st)) pushedCount++;
+  let pushedCount = 0; const fails = [];
+  try { if (await pushOwned(`status/${cfg.machine}.json`, statusText, `상태 ${cfg.label}`, statusCmp, st)) pushedCount++; } catch (e) { fails.push(e.message); }
   for (const l of logs.sort((a, b) => a.date.localeCompare(b.date))) {
     const text = logFileText(cfg.machine, l.date, l.entries);
-    if (await pushOwned(l.path, text, `기록 ${cfg.label} ${l.date}`, undefined, st)) pushedCount++;
+    try { if (await pushOwned(l.path, text, `기록 ${cfg.label} ${l.date}`, undefined, st)) pushedCount++; } catch (e) { fails.push(e.message); }
   }
+  if (fails.length) console.error('오류(다음 수집에서 다시 올림): ' + fails.join(' / ').slice(0, 400));
   if (backfill) st.backfilled = true;
   st.lastCollect = Date.now();
   writeJson(STATE_PATH, st);
@@ -514,7 +551,8 @@ async function runDue() {
 
 async function updateCommand(id, patchFn) {
   const p = `commands/${id}.json`;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 6; i++) {
+    if (i) await sleep(Math.min(6000, 500 * 2 ** i) + Math.random() * 800);
     const f = await getFile(p);
     if (!f) throw new Error('업무지시를 찾지 못함: ' + id);
     const cmd = JSON.parse(f.text);
@@ -523,7 +561,7 @@ async function updateCommand(id, patchFn) {
     const body = { message: `업무지시 ${next.status} ${id}`, content: Buffer.from(JSON.stringify(next, null, 1) + '\n').toString('base64'), branch: cfg.branch, sha: f.sha };
     const r = await gh('PUT', repoUrl(`/contents/${enc(p)}`), body);
     if (r.status === 200 || r.status === 201) return next;
-    if (r.status !== 409 && r.status !== 422) throw new Error('업무지시 갱신 실패: ' + r.status + ' ' + r.txt.slice(0, 200));
+    if (r.status !== 409 && r.status !== 422 && r.status < 500) throw new Error('업무지시 갱신 실패: ' + r.status + ' ' + r.txt.slice(0, 200));
   }
   throw new Error('업무지시 갱신 충돌이 계속됨');
 }
