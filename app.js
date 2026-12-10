@@ -351,6 +351,11 @@ function upcoming(from, to, pjId) {
   }
   return out.sort((a, b) => a.t - b.t);
 }
+function orderCheckerAny(m) {
+  const st = S.status[m];
+  if (!st) return null;
+  return (st.routines || []).find((r) => r.name.includes(ORDER_KW) && r.status !== "completed") || null;
+}
 function orderChecker(m) {
   const st = S.status[m];
   if (!st) return null;
@@ -673,7 +678,7 @@ function orderItem(c) {
   if (c.status === 'pending') {
     const ms = c.target && c.target !== 'any' ? [c.target] : MACHINES.map((m) => m.id);
     const checks = ms.map((m) => ({ m, r: orderChecker(m) })).filter((x) => x.r);
-    if (!checks.length) eta = `<div class="notice" style="margin:8px 0 0">${esc(ms.map(machineLabel).join('·'))}에 업무지시를 가져가는 자동 작업이 아직 없어요. 설정 화면을 봐 주세요.</div>`;
+    if (!checks.length) { const paused = ms.some((m) => orderCheckerAny(m)); eta = `<div class="notice" style="margin:8px 0 0">${esc(ms.map(machineLabel).join('·'))}의 업무지시함 확인 자동 작업이 ${paused ? '꺼져 있어서 아직 가져가지 못해요. Aside에서 그 자동 작업을 켜면 바로 처리돼요.' : '아직 없어요. 설정 화면을 봐 주세요.'}</div>`; }
     else { const nx = checks.map((x) => x.r.next).filter(Boolean).sort((a, b) => a - b)[0]; if (nx) eta = `<div class="small muted" style="margin-top:6px">다음 확인 ${esc(fmtWhen(Math.max(nx, toMs(c.runAt) || 0)))}</div>`; }
   }
   return `<div class="order"><div class="top">${cmdBadge(c.status)} ${pjBadge(p)} <span class="mtag">${esc(tgt)}</span><span class="when">${when}${who}</span></div>
@@ -694,7 +699,7 @@ const TEMPLATES = ['오늘 루틴 결과를 정리해서 알려줘', '실패하�
 
 function orderForm(pj) {
   const checks = MACHINES.map((m) => ({ m, r: orderChecker(m.id) }));
-  const info = checks.map((x) => x.r ? `${esc(machineLabel(x.m.id))}: ${esc(describeRule(x.r.rrule))}, 다음 확인 ${esc(fmtWhen(x.r.next))}` : `${esc(machineLabel(x.m.id))}: 아직 연결 안 됨`).join('<br>');
+  const info = checks.map((x) => x.r ? `${esc(machineLabel(x.m.id))}: ${esc(describeRule(x.r.rrule))}, 다음 확인 ${esc(fmtWhen(x.r.next))}` : orderCheckerAny(x.m.id) ? `${esc(machineLabel(x.m.id))}: 업무지시함 확인 작업이 꺼져 있음` : `${esc(machineLabel(x.m.id))}: 아직 연결 안 됨`).join('<br>');
   return `<form class="form" data-form="order">
     <div class="row">
       <label class="f">프로젝트<select class="in" name="projectId" data-keep="o-pj">${projectOptions(pj || 'etc', true)}</select></label>
@@ -820,7 +825,7 @@ function viewSettings() {
     const oc = orderChecker(m.id);
     h += `<div class="card pad"><div style="display:flex;align-items:center;gap:8px"><b style="font-size:16px">${esc(machineLabel(m.id))}</b><span class="mchip ${s.cls}" style="margin-left:auto"><span class="dot"></span>${esc(s.text)}</span></div>`;
     if (st) {
-      h += `<dl class="kv" style="margin-top:12px"><dt>컴퓨터 이름</dt><dd>${esc(st.host || '-')}</dd><dt>루틴</dt><dd>${(st.routines || []).length}개 (켜짐 ${(st.routines || []).filter((r) => r.status === 'active').length})</dd><dt>업무지시 확인</dt><dd>${oc ? esc(describeRule(oc.rrule)) + ' · 다음 ' + esc(fmtWhen(oc.next)) : '<span style="color:var(--amber)">아직 없음</span>'}</dd><dt>수집기 버전</dt><dd>${esc(st.version || '-')}</dd></dl>`;
+      h += `<dl class="kv" style="margin-top:12px"><dt>컴퓨터 이름</dt><dd>${esc(st.host || '-')}</dd><dt>루틴</dt><dd>${(st.routines || []).length}개 (켜짐 ${(st.routines || []).filter((r) => r.status === 'active').length})</dd><dt>업무지시 확인</dt><dd>${oc ? esc(describeRule(oc.rrule)) + ' · 다음 ' + esc(fmtWhen(oc.next)) : orderCheckerAny(m.id) ? '<span style="color:var(--amber)">만들어 둠, 꺼져 있음</span>' : '<span style="color:var(--amber)">아직 없음</span>'}</dd><dt>수집기 버전</dt><dd>${esc(st.version || '-')}</dd></dl>`;
     } else {
       h += `<p class="muted small" style="margin:10px 0">아직 이 컴퓨터의 자료가 올라오지 않았어요.</p>${m.id === 'macbook' ? '<button class="btn pri" data-act="macbook">맥북 연결하는 방법</button>' : ''}`;
     }
