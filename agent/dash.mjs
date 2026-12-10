@@ -20,7 +20,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.ADASH_CONFIG || path.join(HERE, 'config.json');
 const STATE_PATH = path.join(HERE, 'state.json');
@@ -146,6 +146,7 @@ function triggerKind(trig) {
 }
 
 // ---------- 세션 기록 파일(현재 단계 읽기) ----------
+const TOOL_KO = { repl: "브라우저·스크립트 작업", Bash: "명령 실행", bash_interact: "명령 실행", read_file: "파일 읽기", write_file: "파일 쓰기", edit_file: "파일 고치기", WebSearch: "웹 검색", WebFetch: "웹 페이지 읽기", subagent: "하위 작업에 맡김", subagent_wait: "하위 작업 기다림", ask_user_question: "질문하고 기다림", memory_search: "기억 찾기", history_search: "방문 기록 찾기", write_todos: "할 일 정리", routine_update: "자동 작업 설정", message_agent: "다른 작업에 연락", notification: "알림 보내기", search_tools: "도구 찾기", get_time: "시간 확인" };
 let sessionDirMap = null;
 function sessionDir(root, id) {
   if (!sessionDirMap) {
@@ -181,7 +182,7 @@ function currentStep(root, id) {
         const texts = m.content.filter((c) => c && c.type === 'text').map((c) => c.text).join(' ').trim();
         const isLast = i === lines.length - 1;
         if (calls.length) {
-          const titles = calls.map((c) => (c.arguments && (c.arguments.title || c.arguments.description)) || c.name).filter(Boolean);
+          const titles = [...new Set(calls.map((c) => (c.arguments && (c.arguments.title || c.arguments.description)) || TOOL_KO[c.name] || c.name).filter(Boolean))];
           return { text: cleanText(titles.join(', '), 120), at: m.timestamp || st.mtimeMs, tool: calls[0].name, inProgress: isLast || pendingTool };
         }
         if (texts) return { text: cleanText(texts, 120), at: m.timestamp || st.mtimeMs, tool: null, inProgress: false };
