@@ -867,7 +867,7 @@ function renderConnect(msg) {
     <p class="muted">맥미니·맥북의 루틴 상태와 작업 기록은 비공개 저장소에 있어요. 이 브라우저에서 한 번만 열쇠(토큰)를 넣으면 계속 열려요.</p>
     ${msg ? `<div class="notice">${esc(msg)}</div>` : ''}
     <form class="form" data-form="connect" style="margin-top:14px">
-      <label class="f">열쇠(토큰)<input class="in" name="token" type="password" autocomplete="off" placeholder="github_pat_ 로 시작하는 값" required></label>
+      <label class="f">열쇠(토큰) 또는 연결 링크<input class="in" name="token" type="password" autocomplete="off" placeholder="연결 링크를 그대로 붙여 넣어도 돼요" required></label>
       <details><summary class="small muted" style="cursor:pointer">저장소 바꾸기</summary><div class="row" style="margin-top:8px"><label class="f">계정<input class="in" name="owner" value="${esc(S.cfg.owner)}"></label><label class="f">저장소<input class="in" name="repo" value="${esc(S.cfg.repo)}"></label></div></details>
       <div><button class="btn pri" type="submit">연결하기</button></div>
     </form>
@@ -1033,7 +1033,11 @@ document.addEventListener('submit', async (ev) => {
   if (btn) btn.disabled = true;
   try {
     if (f.dataset.form === 'connect') {
-      const cfg = { ...S.cfg, token: fd.token.trim(), owner: (fd.owner || S.cfg.owner).trim(), repo: (fd.repo || S.cfg.repo).trim() };
+      let tk = fd.token.trim(), ow = (fd.owner || S.cfg.owner).trim(), rp = (fd.repo || S.cfg.repo).trim();
+      const lm = tk.match(/#connect=([A-Za-z0-9_-]+)/);
+      if (lm) { try { const j = JSON.parse(decodeURIComponent(escape(atob(lm[1].replace(/-/g, "+").replace(/_/g, "/"))))); tk = j.t; ow = j.o || ow; rp = j.r || rp; } catch { throw new Error("연결 링크가 잘렸어요. 다시 복사해 주세요"); } }
+      tk = tk.replace(/\s+/g, "");
+      const cfg = { ...S.cfg, token: tk, owner: ow, repo: rp };
       const src = new GitHubSource(cfg);
       const c = await src.check();
       if (!c.ok) throw new Error(c.status === 401 ? '열쇠가 맞지 않아요' : c.status === 404 ? '저장소를 찾지 못했어요 (열쇠 권한을 확인해 주세요)' : '연결 실패 ' + c.status);
