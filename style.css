@@ -237,3 +237,77 @@ input.in:focus,select.in:focus,textarea.in:focus{border-color:#9db4d8;box-shadow
 .notice.info{background:var(--blue-soft);color:#173f8a}
 .tl{display:flex;flex-direction:column}
 .spacer{height:8px}
+
+/* ===== 2026-12-11 막힌 곳 표 + 모바일 개선 ===== */
+.tabs .ti{display:none}
+@media (min-width:641px){.tabs a{display:inline-flex;align-items:center;gap:0}}
+.tabs .ts{display:none}
+.tabs a .cnt.err{background:var(--red-soft);color:var(--red)}
+.g6{grid-template-columns:repeat(6,minmax(0,1fr))}
+@media (max-width:1100px){.g6{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.blk-bar{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin:0 0 12px}
+table.bt td.when{white-space:nowrap;color:var(--ink2);font-variant-numeric:tabular-nums;width:1%}
+table.bt td.st{white-space:nowrap;width:1%}
+table.bt td.job{min-width:180px;max-width:320px}
+table.bt td.why{color:var(--ink2);line-height:1.5}
+
+@media (max-width:640px){
+  body{-webkit-text-size-adjust:100%}
+  .topbar{backdrop-filter:none;-webkit-backdrop-filter:none;background:#f5f6f8}
+  .wrap{padding:12px 12px calc(84px + env(safe-area-inset-bottom))}
+  /* 위쪽 줄: 얇게 */
+  .topbar-in{padding:8px 12px;gap:8px}
+  .brand-mark{width:30px;height:30px;border-radius:9px}
+  .brand-text b{font-size:15.5px}
+  .mchip{padding:4px 9px;font-size:12px;gap:5px}
+  .icon-btn{width:32px;height:32px}
+  /* 탭: 화면 아래 고정 막대 */
+  .tabs{position:fixed;left:0;right:0;bottom:0;z-index:30;max-width:none;margin:0;padding:4px 2px calc(4px + env(safe-area-inset-bottom));display:grid;grid-template-columns:repeat(7,1fr);gap:0;background:#fff;box-shadow:0 -2px 12px rgba(16,24,40,.06);border-top:1px solid var(--line);overflow:visible}
+  .tabs a{display:flex;flex-direction:column;align-items:center;gap:2px;padding:6px 0 4px;font-size:10.5px;border-radius:10px;color:var(--ink3);font-weight:600;letter-spacing:-.03em}
+  .tabs a .ti{display:block}
+  .tabs a .tl{display:none}
+  .tabs a .ts{display:block;white-space:nowrap}
+  .tabs a.on{color:var(--brand);background:var(--brand-soft)}
+  .tabs a.on::after{display:none}
+  .tabs a .cnt{position:absolute;top:2px;left:calc(50% + 6px);margin:0;min-width:16px;line-height:16px;font-size:10px;padding:0 4px}
+  /* 제목·글자 */
+  h1.page{font-size:21px;margin:2px 0 2px}
+  .sub{font-size:13px;margin:0 0 12px}
+  .sec{margin:18px 0 8px}
+  .sec h2{font-size:16.5px}
+  /* 숫자 타일: 3칸 작게 */
+  .grid{gap:8px}
+  .g6.stats,.g5{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .stat{padding:10px 11px;border-radius:12px}
+  .stat .k{font-size:11.5px;line-height:1.3;min-height:30px;align-items:flex-start}
+  .stat .v{font-size:22px;margin-top:2px}
+  .stat .v small{font-size:11.5px;margin-left:2px}
+  /* 진행 중 줄 */
+  .lrow{padding:11px 12px;gap:10px}
+  .lrow .spin-ring,.lrow .wait-ring{width:24px;height:24px}
+  .lrow .t{font-size:14.5px}
+  .lrow .step,.lrow .q{font-size:13px;display:block}
+  .lrow .elapsed{font-size:12.5px}
+  /* 목록 */
+  .list .item{padding:11px 12px;gap:10px}
+  .list .time{width:42px;font-size:13px}
+  .list .ttl{font-size:14px}
+  .list .desc{font-size:13px}
+  .pcard{min-height:0;padding:13px}
+  /* 표 → 카드 줄 */
+  table.rt thead{display:none}
+  table.bt,table.bt tbody{display:block;width:100%}
+  table.bt tr{display:grid;grid-template-columns:1fr auto;grid-template-areas:"job st" "when when" "why why";gap:3px 8px;padding:11px 12px;border-bottom:1px solid var(--line2)}
+  table.bt tr:last-child{border-bottom:0}
+  table.bt td{display:block;padding:0;border:0;width:auto!important;min-width:0!important;max-width:none!important}
+  table.bt td.job{grid-area:job}
+  table.bt td.st{grid-area:st;align-self:start}
+  table.bt td.when{grid-area:when;font-size:12px;color:var(--ink3)}
+  table.bt td.why{grid-area:why;font-size:13px;background:var(--gray-soft);border-radius:8px;padding:6px 9px;margin-top:3px}
+  .blk-bar .small.muted{margin-left:0!important;width:100%}
+  .seg button{padding:6px 10px}
+  /* 입력·모달 */
+  input.in,select.in,textarea.in{font-size:16px}
+  .modal .box,.modal > div{max-height:88vh;overflow:auto}
+  .toast{bottom:calc(78px + env(safe-area-inset-bottom))!important}
+}

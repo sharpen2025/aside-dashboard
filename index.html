@@ -8,7 +8,7 @@
 <title>업무 관제실</title>
 <link rel="preconnect" href="https://cdn.jsdelivr.net">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 <header class="topbar">
@@ -25,12 +25,13 @@
     </button>
   </div>
   <nav class="tabs" id="tabs">
-    <a href="#/home" data-tab="home">한눈에</a>
-    <a href="#/project" data-tab="project">프로젝트</a>
-    <a href="#/calendar" data-tab="calendar">일정</a>
-    <a href="#/orders" data-tab="orders">업무지시</a>
-    <a href="#/logs" data-tab="logs">작업 기록</a>
-    <a href="#/settings" data-tab="settings">설정</a>
+    <a href="#/home" data-tab="home"><svg class="ti" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="tl">한눈에</span><span class="ts">홈</span></a>
+    <a href="#/blocked" data-tab="blocked"><svg class="ti" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 3l9.5 17H2.5zM12 10v4M12 17.5v.01" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="tl">막힌 곳</span><span class="ts">막힌 곳</span></a>
+    <a href="#/project" data-tab="project"><svg class="ti" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="tl">프로젝트</span><span class="ts">프로젝트</span></a>
+    <a href="#/calendar" data-tab="calendar"><svg class="ti" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 5h16v15H4zM4 10h16M9 3v4M15 3v4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="tl">일정</span><span class="ts">일정</span></a>
+    <a href="#/orders" data-tab="orders"><svg class="ti" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M4 4h16v12H8l-4 4zM8 9h8M8 12h5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="tl">업무지시</span><span class="ts">지시</span></a>
+    <a href="#/logs" data-tab="logs"><svg class="ti" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM9 11h7M9 15h7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="tl">작업 기록</span><span class="ts">기록</span></a>
+    <a href="#/settings" data-tab="settings"><svg class="ti" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3.9a7 7 0 0 0-2-1.2L14.2 3h-4.4l-.4 2.6a7 7 0 0 0-2 1.2l-2.3-.9-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.3-.9a7 7 0 0 0 2 1.2l.4 2.6h4.4l.4-2.6a7 7 0 0 0 2-1.2l2.3.9 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="tl">설정</span><span class="ts">설정</span></a>
   </nav>
 </header>
 <main id="app" class="wrap">
@@ -38,6 +39,6 @@
 </main>
 <div id="modal" class="modal" hidden></div>
 <div id="toast" class="toast" hidden></div>
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

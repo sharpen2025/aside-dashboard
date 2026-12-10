@@ -305,7 +305,7 @@ const S = {
   syncing: false,
   lastSync: 0,
   error: null,
-  ui: { logFilter: { pj: '', m: '', kind: '', bad: false, sub: false, q: '' }, orderFilter: '', calMonth: null, calSel: null, calPj: '' },
+  ui: { logFilter: { pj: '', m: '', kind: '', bad: false, sub: false, q: '' }, orderFilter: '', calMonth: null, calSel: null, calPj: '', blk: { range: '3d', chat: false } },
 };
 
 function projectsList() { return (S.projects || DEFAULT_PROJECTS).list; }
@@ -520,12 +520,16 @@ function render() {
   document.querySelectorAll('#tabs a').forEach((x) => x.classList.toggle('on', x.dataset.tab === r.tab));
   const pend = commandsList().filter((c) => c.status === 'pending' || c.status === 'running').length;
   const ot = document.querySelector('#tabs a[data-tab="orders"]');
-  ot.innerHTML = '업무지시' + (pend ? `<span class="cnt">${pend}</span>` : '');
+  const icon = (a) => (a.querySelector('svg.ti') ? a.querySelector('svg.ti').outerHTML : '');
+  ot.innerHTML = icon(ot) + '<span class="tl">업무지시</span><span class="ts">지시</span>' + (pend ? `<span class="cnt">${pend}</span>` : '');
+  const bk = document.querySelector('#tabs a[data-tab="blocked"]');
+  if (bk) { const nb = blockedRows('1d', false).length; bk.innerHTML = icon(bk) + '<span class="tl">막힌 곳</span><span class="ts">막힌 곳</span>' + (nb ? `<span class="cnt err">${nb}</span>` : ''); }
   const app = $('#app');
   const y = window.scrollY;
   let html = '';
   if (!Object.keys(S.status).length && !S.lastSync) html = '<div class="loading">불러오는 중…</div>';
   else if (r.tab === 'home') html = viewHome();
+  else if (r.tab === 'blocked') html = viewBlocked();
   else if (r.tab === 'project') html = viewProject(r.a);
   else if (r.tab === 'calendar') html = viewCalendar(r.a, r.b);
   else if (r.tab === 'orders') html = viewOrders();
@@ -570,21 +574,24 @@ function viewHome() {
   const now = Date.now();
   const up = upcoming(now, now + 12 * 3600e3);
   const routines = allRoutines();
+  const blk24 = blockedRows('1d', false);
 
   let h = `<h1 class="page">${esc(fmtDate(now))}</h1><p class="sub">맥미니와 맥북의 자동 작업을 한곳에서 봐요. 20초마다 새로 불러와요.</p>`;
-  h += `<div class="grid g5">
+  h += `<div class="grid g6 stats">
     <a class="card stat ${running.length ? 't-run' : ''}" href="#/home"><div class="k">지금 실행 중</div><div class="v">${running.length}<small>건${subs.length ? ` · 하위 ${subs.length}` : ''}</small></div></a>
     <div class="card stat ${waiting.length ? 't-wait' : ''}"><div class="k">내 확인 필요</div><div class="v">${waiting.length}<small>건</small></div></div>
     <a class="card stat ${bad.length ? 't-err' : ''}" href="#/logs"><div class="k">오늘 끝난 작업</div><div class="v">${tlogs.length}<small>건${bad.length ? ` · 문제 ${bad.length}` : ''}</small></div></a>
     <a class="card stat" href="#/orders"><div class="k">처리 대기 업무지시</div><div class="v">${pend.length}<small>건</small></div></a>
     <a class="card stat" href="#/calendar"><div class="k">오늘 일정</div><div class="v">${sched.length}<small>건</small></div></a>
+    <a class="card stat ${blk24.length ? 't-err' : ''}" href="#/blocked"><div class="k">막힌 곳 (24시간)</div><div class="v">${blk24.length}<small>건</small></div></a>
   </div>`;
+  if (blk24.length) h += `<div class="sec"><h2>막힌 곳</h2><span class="muted small">최근 24시간</span><a class="more" href="#/blocked">전체 보기 ›</a></div>` + blockedTable(blk24.slice(0, 5));
 
   h += `<div class="sec"><h2>지금 일하는 중</h2></div>`;
   if (running.length) h += `<div class="card live">${running.map(liveRow).join('')}</div>`;
   else h += `<div class="empty">지금 실행 중인 작업이 없어요.${up[0] ? ` 다음 실행은 <b>${esc(hm(up[0].t))}</b> ${esc(up[0].r.name)}` : ''}</div>`;
   if (subs.length) h += `<details class="card" style="margin-top:10px"><summary class="pad small muted" style="cursor:pointer">하위 작업 ${subs.length}건 보기</summary>${subs.map(liveRow).join('')}</details>`;
-  if (waiting.length) {
+  if (waiting.length && !blk24.length) {
     h += `<div class="sec"><h2>내 확인이 필요해요</h2><span class="muted small">Aside 앱에서 답하거나 승인하면 이어서 진행돼요</span></div>`;
     h += `<div class="card live">${waiting.map(liveRow).join('')}</div>`;
   }
@@ -637,6 +644,63 @@ function logItem(e) {
     <div class="desc clamp">${esc(text) || '<span class="muted">(요약 없음)</span>'}</div>
     <div class="meta small muted" style="margin-top:5px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">${pjBadge(e.pj)} ${mtag(e.m)} <span>${esc(KIND_LABEL[e.k] || '')}</span>${dur ? `<span>· ${esc(dur)} 걸림</span>` : ''}</div>
   </div><div class="side">${stBadge(e.st)}</div></div>`;
+}
+
+
+// ---------- 막힌 곳 (2026-12-11) ----------
+// 오류·중단으로 끝난 작업, 요약 앞부분에 '막힘' 말이 있는 작업, 내 답을 기다리는 작업, 실패한 업무지시를 한 표로.
+const BLK_RE = /(막힌 단계[:：]|막혔|막혀서|막혀 있|로그인 필요|로그인(을|이)? ?(못|안 돼|안 됨|풀려|실패)|인증(이|을)? ?(필요|막|대기|안 돼|안 됨)|파일 없음|지침 파일 (없|읽기 실패)|못 올렸|못 했어요|못 했습니다|못 했어|못 만들었|못 걸었|못 넣었|올리지 못|하지 못|실패했|실패\(|게시 실패|예약 실패|멈췄어요|멈췄습니다|멈춰 있|권한(이|을)? ?(없|필요)|승인(을|이)? ?(기다리|필요|대기)|402|429|Insufficient|복귀 실패|접속(이|을)? ?(안|못))/;
+const BLK_NEG = /(막힌 (단계|곳)[은는이가]?\s*(없|0)|막힘 없|실패[한는]?\s*(건|것|곳)?[은이가]?\s*(없|0)|문제[는가]?\s*없|이상 없|없습니다\.?$|없어요\.?$|없음\.?$|없었(어요|습니다))/;
+function firstLineOf(s) { return String(s || '').split('\n').map((x) => x.trim()).filter(Boolean)[0] || ''; }
+function blockOf(e) {
+  if (e.st === 'error') return { type: 'err', why: firstLineOf(e.sum) || '오류로 끝났어요' };
+  if (e.st === 'aborted') return { type: 'err', why: firstLineOf(e.sum) || '중간에 멈췄어요' };
+  const lines = String(e.sum || '').split(/\n+/).map((x) => x.replace(/^[·\-*\s\d.)]+/, '').trim()).filter(Boolean).slice(0, 6);
+  for (const l of lines) if (BLK_RE.test(l) && !BLK_NEG.test(l)) return { type: 'block', why: l };
+  return null;
+}
+function blockedRows(range, withChat) {
+  const now = Date.now();
+  const from = range === 'today' ? new Date(ymd(now) + 'T00:00:00+09:00').getTime() : range === '1d' ? now - DAY : now - 3 * DAY;
+  const rows = [];
+  for (const a of allActive()) if (a.st === 'waiting') rows.push({ t: a.wait && a.wait.since ? a.wait.since : a.start || now, title: a.name, pj: a.pj, m: a.m, type: 'wait', why: a.wait ? a.wait.text : 'Aside 앱에서 답이나 승인을 기다려요', k: a.kind });
+  for (const e of allLogs()) {
+    if (e.t < from || e.k === 'subagent') continue;
+    if (/(결과 보고|루틴 점검)/.test(e.title || '')) continue; // 다른 작업 결과를 모아 알려 주는 보고는 원래 작업과 겹치므로 뺌
+    if (!withChat && (e.k === 'chat' || e.k === 'telegram') && e.st === 'ok') continue;
+    const b = blockOf(e);
+    if (b) rows.push({ t: e.t, title: e.title, pj: e.pj, m: e.m, type: b.type, why: b.why, id: e.id, k: e.k });
+  }
+  for (const c of commandsList()) {
+    const t = toMs(c.finishedAt) || toMs(c.createdAt) || 0;
+    if (c.status === 'failed' && t >= from) rows.push({ t, title: '업무지시: ' + c.text.split('\n')[0].slice(0, 40), pj: projectById(c.projectId), m: c.claimedBy || c.target || '', type: 'err', why: firstLineOf(c.result) || '실패', k: 'command' });
+  }
+  rows.sort((a, b) => b.t - a.t);
+  return rows;
+}
+const BLK_LABEL = { err: ['오류', 'b-err'], block: ['막힘', 'b-wait'], wait: ['내 답 필요', 'b-run'] };
+function blkWhen(t) { const d = ymd(t) === ymd(Date.now()) ? '오늘' : ymd(t) === ymd(Date.now() - DAY) ? '어제' : fmtDateYmd(ymd(t)).replace(/\s*\(.+\)/, ''); return `${d} ${hm(t)}`; }
+function blockedTable(rows) {
+  if (!rows.length) return '<div class="empty">막힌 곳이 없어요.</div>';
+  return `<div class="card tbl-wrap"><table class="rt bt"><thead><tr><th>언제</th><th>작업</th><th>상태</th><th>막힌 내용</th></tr></thead><tbody>${rows.map((r) => {
+    const [lt, lc] = BLK_LABEL[r.type];
+    return `<tr${r.id ? ` class="click" data-act="log" data-id="${esc(r.id)}"` : ''}>
+      <td class="when">${esc(blkWhen(r.t))}</td>
+      <td class="job"><div class="nm">${esc(r.title)}</div><div class="small muted bt-meta">${esc(r.pj.name)}${r.m ? ' · ' + esc(machineLabel(r.m)) : ''}${r.k ? ' · ' + esc(KIND_LABEL[r.k] || '') : ''}</div></td>
+      <td class="st"><span class="badge ${lc}">${lt}</span></td>
+      <td class="why">${esc(r.why)}</td></tr>`;
+  }).join('')}</tbody></table></div>`;
+}
+function viewBlocked() {
+  const B = S.ui.blk;
+  const rows = blockedRows(B.range, B.chat);
+  const n = (t) => rows.filter((r) => r.type === t).length;
+  let h = `<h1 class="page">막힌 곳</h1><p class="sub">오류로 끝났거나, 결과 보고에 '못 했다·로그인 필요·승인 대기'처럼 막힌 내용이 있는 작업만 모았어요. 줄을 누르면 전체 보고가 보여요.</p>`;
+  h += `<div class="blk-bar"><div class="seg">${[['today', '오늘'], ['1d', '24시간'], ['3d', '최근 3일']].map(([k, l]) => `<button data-act="blk-range" data-k="${k}" class="${B.range === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-act="blk-chat" ${B.chat ? 'checked' : ''}>대화·텔레그램 답도 보기</label>
+    <span class="small muted" style="margin-left:auto">오류 ${n('err')} · 막힘 ${n('block')} · 내 답 필요 ${n('wait')}</span></div>`;
+  h += blockedTable(rows);
+  return h;
 }
 
 function viewProject(pid) {
@@ -1004,6 +1068,7 @@ document.addEventListener('click', async (ev) => {
   try {
     if (act === 'close') closeModal();
     else if (act === 'log') modalLog(el.dataset.id);
+    else if (act === 'blk-range') { S.ui.blk.range = el.dataset.k; render(); }
     else if (act === 'routine') modalRoutine(el.dataset.key);
     else if (act === 'order-new') modalOrder(el.dataset.pj);
     else if (act === 'order-about') { const r = allRoutines().find((x) => x.key === el.dataset.key); closeModal(); modalOrder(r.pj.id, `'${r.name}' 루틴 관련: `); }
@@ -1034,6 +1099,7 @@ document.addEventListener('change', async (ev) => {
   try {
     if (act === 'lf') { S.ui.logFilter[el.dataset.k] = el.value; if (el.dataset.k === 'pj') S.ui.logFilter._pre = route().a; render(); }
     else if (act === 'lfb') { S.ui.logFilter.bad = el.checked; render(); }
+    else if (act === 'blk-chat') { S.ui.blk.chat = el.checked; render(); }
     else if (act === 'lfs') { S.ui.logFilter.sub = el.checked; render(); }
     else if (act === 'calpj') { S.ui.calPj = el.value; render(); }
     else if (act === 'assign') { const id = el.dataset.id, v = el.value; await mutateProjects((d) => { d.assign = d.assign || {}; d.assign[id] = v; }, '루틴 프로젝트 지정'); toast('프로젝트를 바꿨어요'); render(); modalRoutine(allRoutines().find((r) => r.id === id).key); }
