@@ -243,14 +243,30 @@ class GitHubSource {
     return text;
   }
   async write(path, text, message, sha) {
+    // 2026-12-11: 맥미니·맥북 수집기와 이 화면이 같은 저장소에 동시에 쓰면 GitHub가 409(브랜치가 그새 바뀜)·500을 돌려준다.
+    // 브랜치 경합·서버 오류는 잠깐 쉬었다 같은 내용으로 다시 시도하고, 파일 자체가 그새 바뀐 경우만 409로 넘겨 위에서 새로 읽고 다시 적용한다.
     const body = { message, content: b64encode(text), branch: this.cfg.branch };
     if (sha) body.sha = sha;
-    const r = await this.api('PUT', `/contents/${path.split('/').map(encodeURIComponent).join('/')}`, body);
-    if (r.status === 409 || r.status === 422) throw Object.assign(new Error('다른 곳에서 먼저 바뀌었어요. 다시 시도해 주세요.'), { code: 409 });
-    if (r.status !== 200 && r.status !== 201) throw new Error('저장 실패 (' + r.status + ')');
-    const newSha = r.json.content.sha;
-    this.blobs.set(newSha, text);
-    return newSha;
+    const url = `/contents/${path.split('/').map(encodeURIComponent).join('/')}`;
+    let last = null;
+    for (let i = 0; i < 7; i++) {
+      let r;
+      try { r = await this.api('PUT', url, body); } catch (e) { r = { status: 0, json: null }; }
+      if (r.status === 200 || r.status === 201) {
+        const newSha = r.json.content.sha;
+        this.blobs.set(newSha, text);
+        return newSha;
+      }
+      last = r;
+      const msg = (r.json && r.json.message) || '';
+      const branchRace = r.status === 409 && /but expected/i.test(msg);
+      const retryable = branchRace || r.status === 0 || r.status === 500 || r.status === 502 || r.status === 503 || r.status === 504 || r.status === 429;
+      if (r.status === 401) throw Object.assign(new Error('토큰이 맞지 않거나 만료됐어요.'), { code: 401 });
+      if (!retryable && (r.status === 409 || r.status === 422)) throw Object.assign(new Error('다른 곳에서 먼저 바뀌었어요. 다시 불러와 적용할게요.'), { code: 409 });
+      if (!retryable) break;
+      await new Promise((res) => setTimeout(res, Math.min(8000, 700 * 2 ** i) + Math.random() * 900));
+    }
+    throw new Error('저장 실패 (' + (last ? last.status : '?') + '). 잠시 뒤 다시 눌러 주세요.');
   }
 }
 
@@ -450,21 +466,21 @@ async function saveJson(path, obj, message, sha) {
   return newSha;
 }
 async function mutateSchedules(fn, message) {
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 4; i++) {
     const cur = JSON.parse(JSON.stringify(S.schedules || { items: [] }));
     cur.items = cur.items || [];
     fn(cur);
     try { S.schedulesSha = await saveJson('schedules.json', cur, message, S.schedulesSha); S.schedules = cur; return; }
-    catch (e) { if (e.code === 409 && i === 0) { await sync(); continue; } throw e; }
+    catch (e) { if (e.code === 409 && i < 3) { await waitSync(); continue; } throw e; }
   }
 }
 async function mutateProjects(fn, message) {
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 4; i++) {
     const cur = JSON.parse(JSON.stringify(S.projects || DEFAULT_PROJECTS));
     cur.assign = cur.assign || {};
     fn(cur);
     try { S.projectsSha = await saveJson('projects.json', cur, message, S.projectsSha); S.projects = cur; return; }
-    catch (e) { if (e.code === 409 && i === 0) { await sync(); continue; } throw e; }
+    catch (e) { if (e.code === 409 && i < 3) { await waitSync(); continue; } throw e; }
   }
 }
 async function createCommand({ projectId, target, runAt, text, scheduleId }) {
@@ -479,10 +495,17 @@ async function createCommand({ projectId, target, runAt, text, scheduleId }) {
 }
 async function setCommandStatus(cmd, status) {
   const path = `commands/${cmd.id}.json`;
-  const sha = S.tree[path];
-  const next = { ...cmd, status, ...(status === 'cancelled' ? { finishedAt: new Date().toISOString(), result: '대시보드에서 취소함' } : {}) };
-  await saveJson(path, next, `업무지시 ${status} ${cmd.id}`, sha);
-  S.commands[path] = next;
+  for (let i = 0; i < 4; i++) {
+    const base = S.commands[path] || cmd;
+    const next = { ...base, status, ...(status === 'cancelled' ? { finishedAt: new Date().toISOString(), result: '대시보드에서 취소함' } : {}) };
+    try { await saveJson(path, next, `업무지시 ${status} ${cmd.id}`, S.tree[path]); S.commands[path] = next; return; }
+    catch (e) { if (e.code === 409 && i < 3) { await waitSync(); continue; } throw e; }
+  }
+}
+// 다른 동기화가 돌고 있으면 끝날 때까지 기다렸다가 새로 불러온다(sync()는 진행 중이면 그냥 돌아가 버려서 옛 sha로 다시 쓰는 문제가 있었다).
+async function waitSync() {
+  for (let k = 0; k < 40 && S.syncing; k++) await new Promise((r) => setTimeout(r, 250));
+  await sync();
 }
 
 // ---------- 화면 ----------
