@@ -311,3 +311,40 @@ table.bt td.why{color:var(--ink2);line-height:1.5}
   .modal .box,.modal > div{max-height:88vh;overflow:auto}
   .toast{bottom:calc(78px + env(safe-area-inset-bottom))!important}
 }
+
+/* 게시 계정 바로가기 (2026-12-11) */
+.accs{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+.acc{display:inline-flex;align-items:center;gap:5px;padding:2px 9px 2px 7px;border-radius:999px;font-size:12.5px;font-weight:600;line-height:20px;border:1px solid var(--line);background:#fff;color:var(--ink2);white-space:nowrap}
+.acc:hover{background:var(--gray-soft);color:var(--ink)}
+.acc-ig{color:#b1306e;border-color:#f1d3e2}
+.acc-blog{color:#13853f;border-color:#cdebd8}
+.acc-web{color:#1f5fbf;border-color:#d3e0f3}
+.accbox{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0}
+.accg{padding:6px 0}
+.accg + .accg{border-left:1px solid var(--line2)}
+.accg-h{display:flex;align-items:center;gap:7px;font-weight:700;font-size:14px;padding:8px 16px 6px;color:var(--ink2)}
+.accg-h span{font-weight:500;color:var(--ink3);font-size:13px}
+.accrow{display:flex;align-items:center;gap:8px;padding:9px 16px;flex-wrap:wrap}
+.accrow:hover{background:#fafbfc}
+.accrow b{font-size:14.5px}
+.accrow .go{margin-left:auto;font-size:13px;color:var(--ink3)}
+.accrow:hover .go{color:var(--brand)}
+@media (max-width:760px){.accbox{grid-template-columns:1fr}.accg + .accg{border-left:0;border-top:1px solid var(--line2)}.accrow .rc{display:none}}
+
+/* 루틴 삭제·정리 */
+.btn.pri.del{background:var(--red);border-color:var(--red)}
+.btn.pri.del:hover{background:#a11f17}
+table.rt td.rdel{text-align:right;white-space:nowrap;width:1%}
+.clean-bar{display:flex;align-items:center;gap:12px;padding:10px 14px;margin-bottom:10px;position:sticky;top:112px;z-index:5;flex-wrap:wrap}
+.clean-bar .btn{margin-left:auto}
+.clean-list .item{cursor:pointer;align-items:center}
+.clean-list .item input[type=checkbox]{width:18px;height:18px;flex:0 0 auto;accent-color:var(--red)}
+.clean-list .item.locked{cursor:default;opacity:.7}
+.links-form{margin-top:8px}
+.links-form .row > *{min-width:0}
+.links-form .btn{flex:0 0 auto!important;width:auto}
+.foot .badge.l{margin-right:auto}
+@media (max-width:640px){
+  .clean-bar{top:auto;bottom:calc(66px + env(safe-area-inset-bottom));position:sticky}
+  table.rt td.rdel{display:none}
+}

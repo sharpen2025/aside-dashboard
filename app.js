@@ -299,13 +299,15 @@ const S = {
   projectsSha: null,
   schedules: { items: [] },
   schedulesSha: null,
+  links: { routines: {} },
+  linksSha: null,
   commands: {}, // path -> cmd
   logs: {}, // path -> entries
   logDaysShown: 3,
   syncing: false,
   lastSync: 0,
   error: null,
-  ui: { logFilter: { pj: '', m: '', kind: '', bad: false, sub: false, q: '' }, orderFilter: '', calMonth: null, calSel: null, calPj: '', blk: { range: '3d', chat: false } },
+  ui: { logFilter: { pj: '', m: '', kind: '', bad: false, sub: false, q: '' }, orderFilter: '', calMonth: null, calSel: null, calPj: '', blk: { range: '3d', chat: false }, clean: { f: 'cand', sel: new Set() } },
 };
 
 function projectsList() { return (S.projects || DEFAULT_PROJECTS).list; }
@@ -368,6 +370,83 @@ function allLogs() {
   return out;
 }
 function commandsList() { return Object.values(S.commands).sort((a, b) => (toMs(b.createdAt) || 0) - (toMs(a.createdAt) || 0)); }
+
+// ---------- 게시 계정 바로가기 ----------
+// links.json: { "routines": { "<루틴ID>": ["@인스타아이디", "blog:네이버블로그아이디", "https://주소"] } }
+const IG_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17.2" cy="6.8" r="1.2" fill="currentColor"/></svg>';
+const BLOG_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="M5 4h14v12H9l-4 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 9h6M9 12h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+function parseLink(spec) {
+  const s = String(spec || '').trim();
+  if (!s) return null;
+  let m;
+  if ((m = s.match(/^@([A-Za-z0-9_.]{1,30})$/)) || (m = s.match(/^(?:ig|insta|인스타)\s*[:：]\s*@?([A-Za-z0-9_.]{1,30})$/i)) || (m = s.match(/instagram\.com\/([A-Za-z0-9_.]{1,30})/i))) return { t: 'ig', id: m[1], label: '@' + m[1], url: `https://www.instagram.com/${m[1]}/` };
+  if ((m = s.match(/^(?:blog|블로그)\s*[:：]\s*([A-Za-z0-9_-]{2,40})$/i)) || (m = s.match(/blog\.naver\.com\/([A-Za-z0-9_-]{2,40})/i))) return { t: 'blog', id: m[1], label: m[1], url: `https://blog.naver.com/${m[1]}` };
+  if (/^https?:\/\/\S+$/i.test(s)) { let host = s; try { host = new URL(s).host.replace(/^www\./, ''); } catch {} return { t: 'web', id: host, label: host, url: s }; }
+  return null;
+}
+const linkSpecs = (r) => (S.links && S.links.routines && S.links.routines[r.id]) || [];
+function linksOf(r) { return linkSpecs(r).map(parseLink).filter(Boolean); }
+function linkChip(l) { return `<a class="acc acc-${l.t}" href="${esc(l.url)}" target="_blank" rel="noopener" title="${esc(l.url)}">${l.t === 'ig' ? IG_SVG : BLOG_SVG}<span>${esc(l.label)}</span></a>`; }
+function linkChips(r) { const ls = linksOf(r); return ls.length ? `<div class="accs">${ls.map(linkChip).join('')}</div>` : ''; }
+function accountsCard(rs) {
+  const map = new Map();
+  for (const r of rs) for (const l of linksOf(r)) { if (!map.has(l.url)) map.set(l.url, { l, rs: [] }); map.get(l.url).rs.push(r); }
+  const g = [...map.values()];
+  if (!g.length) return '';
+  const part = (ig, title) => {
+    const xs = g.filter((x) => (x.l.t === 'ig') === ig).sort((a, b) => a.rs[0].pj.name.localeCompare(b.rs[0].pj.name) || a.l.label.localeCompare(b.l.label));
+    if (!xs.length) return '';
+    return `<div class="accg"><div class="accg-h">${ig ? IG_SVG : BLOG_SVG}${title} <span>${xs.length}</span></div>${xs.map((x) => {
+      const on = x.rs.filter((r) => r.status === 'active').length;
+      return `<a class="accrow" href="${esc(x.l.url)}" target="_blank" rel="noopener" title="${esc(x.rs.map((r) => r.name).join('\n'))}"><b>${esc(x.l.label)}</b>${pjBadge(x.rs[0].pj)}<span class="small muted rc">${on ? `켜진 루틴 ${on}개` : '켜진 루틴 없음'}</span><span class="go">열기 ›</span></a>`;
+    }).join('')}</div>`;
+  };
+  return `<div class="card accbox">${part(true, '인스타그램')}${part(false, '블로그')}</div>`;
+}
+async function mutateLinks(fn, message) {
+  for (let i = 0; i < 4; i++) {
+    const cur = JSON.parse(JSON.stringify(S.links || { routines: {} }));
+    cur.routines = cur.routines || {};
+    fn(cur);
+    try { S.linksSha = await saveJson('links.json', cur, message, S.linksSha); S.links = cur; return; }
+    catch (e) { if (e.code === 409 && i < 3) { await waitSync(); continue; } throw e; }
+  }
+}
+
+// ---------- 루틴 삭제 요청 ----------
+const isOrderRoutine = (r) => String(r.name).includes(ORDER_KW);
+function pendingDeletes() {
+  const map = new Map();
+  for (const c of commandsList()) if (c.kind === 'routine-delete' && (c.status === 'pending' || c.status === 'running')) for (const x of c.routines || []) map.set(x.m + ':' + x.id, c);
+  return map;
+}
+const R_STATUS = (r) => (r.status === 'active' ? (r.next ? ['켜짐', 'b-ok'] : ['켜짐(예정 없음)', 'b-wait']) : r.status === 'paused' ? ['꺼짐', 'b-gray'] : r.status === 'completed' ? ['끝남(1회)', 'b-gray'] : [r.status, 'b-gray']);
+const rStatusBadge = (r) => { const [t, c] = R_STATUS(r); return `<span class="badge ${c}">${esc(t)}</span>`; };
+const isCleanCand = (r) => !isOrderRoutine(r) && (r.status === 'completed' || r.status === 'paused' || (r.status === 'active' && !r.next));
+function deleteText(list, label) {
+  return `[루틴 삭제 요청] 사용자가 업무 관제실에서 루틴을 직접 골라 확인창까지 거쳐 보낸 삭제 요청이에요. 아래 루틴을 이 컴퓨터(${label})에서 삭제해 주세요.\n`
+    + list.map((r) => `- ${r.name} (ID ${r.id})`).join('\n')
+    + `\n\n처리 방법\n1) 루틴마다 aside.routines.get(ID) 결과를 dash.mjs가 있는 폴더의 deleted_routines/<ID>.json 에 백업해요(나중에 되살릴 때 씀).\n2) routine_update 도구로 삭제해요. 이 세션에 그 도구가 없으면 notify_parent로 부모 세션에 ID 목록과 이 지시 ID를 넘겨 삭제를 맡기고, 부모가 삭제를 확인한 뒤 dash.mjs finish 로 끝내요.\n3) 목록에 없는 루틴과 '업무지시함 확인' 루틴은 건드리지 않아요.`;
+}
+function modalDelete(keys) {
+  const pend = pendingDeletes();
+  const rs = keys.map((k) => allRoutines().find((r) => r.key === k)).filter((r) => r && !isOrderRoutine(r) && !pend.has(r.key));
+  if (!rs.length) return toast('지울 수 있는 루틴이 없어요 (이미 삭제 대기 중이거나 업무지시함 루틴이에요)', true);
+  openModal(`<h3>루틴 ${rs.length}개 삭제</h3>
+    <div class="card list" style="max-height:320px;overflow:auto">${rs.map((r) => `<div class="item"><div class="main"><div class="ttl">${esc(r.name)}</div><div class="desc">${rStatusBadge(r)} ${pjBadge(r.pj)} ${mtag(r.m)}</div></div></div>`).join('')}</div>
+    <div class="notice">삭제하면 다시 켤 수 없어요. 혹시 몰라 루틴 설정(지시문·시간)은 그 컴퓨터에 백업해 둬요. 그 컴퓨터의 업무지시함 확인(15분마다) 때 지워지고, 지워지면 목록에서 사라져요.</div>
+    <div class="foot"><button class="btn" data-act="close">취소</button><button class="btn pri del" data-act="routine-del-go" data-keys="${esc(rs.map((r) => r.key).join(','))}">${rs.length}개 삭제 요청 보내기</button></div>`);
+}
+async function sendDeletes(keys) {
+  const rs = keys.map((k) => allRoutines().find((r) => r.key === k)).filter(Boolean);
+  const byM = new Map();
+  for (const r of rs) { if (!byM.has(r.m)) byM.set(r.m, []); byM.get(r.m).push(r); }
+  for (const [m, list] of byM) {
+    const pjs = [...new Set(list.map((r) => r.pj.id))];
+    await createCommand({ projectId: pjs.length === 1 ? pjs[0] : 'ops', target: m, text: deleteText(list, machineLabel(m)), extra: { kind: 'routine-delete', routines: list.map((r) => ({ id: r.id, name: r.name, m })) } });
+  }
+  for (const k of keys) S.ui.clean.sel.delete(k);
+}
 function upcoming(from, to, pjId) {
   const out = [];
   for (const r of allRoutines()) {
@@ -426,7 +505,7 @@ async function sync(force) {
     S.tree = tree;
     const need = [];
     for (const p of Object.keys(tree)) {
-      if (/^status\/[^/]+\.json$/.test(p) || p === 'projects.json' || p === 'schedules.json' || /^commands\/[^/]+\.json$/.test(p)) need.push(p);
+      if (/^status\/[^/]+\.json$/.test(p) || p === 'projects.json' || p === 'schedules.json' || p === 'links.json' || /^commands\/[^/]+\.json$/.test(p)) need.push(p);
     }
     need.push(...wantedLogPaths());
     const todo = need.filter((p) => S.loaded[p] !== tree[p]);
@@ -439,11 +518,13 @@ async function sync(force) {
       if (p.startsWith('status/')) { if (data) S.status[data.machine || p.slice(7, -5)] = data; }
       else if (p === 'projects.json') { if (data && Array.isArray(data.list)) { S.projects = data; S.projectsSha = tree[p]; } }
       else if (p === 'schedules.json') { if (data) { S.schedules = Object.assign({ items: [] }, data); S.schedulesSha = tree[p]; } }
+      else if (p === 'links.json') { if (data) { S.links = Object.assign({ routines: {} }, data); S.linksSha = tree[p]; } }
       else if (p.startsWith('commands/')) { if (data) S.commands[p] = data; }
       else if (p.startsWith('logs/')) { if (data) S.logs[p] = data.entries || []; }
     }));
     if (!tree['projects.json']) S.projectsSha = null;
     if (!tree['schedules.json']) S.schedulesSha = null;
+    if (!tree['links.json']) S.linksSha = null;
     S.error = null;
     S.lastSync = Date.now();
   } catch (e) {
@@ -483,10 +564,10 @@ async function mutateProjects(fn, message) {
     catch (e) { if (e.code === 409 && i < 3) { await waitSync(); continue; } throw e; }
   }
 }
-async function createCommand({ projectId, target, runAt, text, scheduleId }) {
+async function createCommand({ projectId, target, runAt, text, scheduleId, extra }) {
   const id = uid('c');
   const pj = projectById(projectId);
-  const cmd = { id, createdAt: new Date().toISOString(), projectId: pj.id, projectName: pj.name, target: target || 'any', runAt: runAt ? new Date(runAt).toISOString() : null, text: text.trim(), status: 'pending', from: 'dashboard' };
+  const cmd = { id, createdAt: new Date().toISOString(), projectId: pj.id, projectName: pj.name, target: target || 'any', runAt: runAt ? new Date(runAt).toISOString() : null, text: text.trim(), status: 'pending', from: 'dashboard', ...(extra || {}) };
   if (scheduleId) cmd.scheduleId = scheduleId;
   const path = `commands/${id}.json`;
   await saveJson(path, cmd, `업무지시 ${pj.name}`);
@@ -535,6 +616,7 @@ function render() {
   else if (r.tab === 'orders') html = viewOrders();
   else if (r.tab === 'logs') html = viewLogs();
   else if (r.tab === 'settings') html = viewSettings();
+  else if (r.tab === 'routines') html = viewRoutines();
   else html = viewHome();
   if (S.error && S.error.code !== 401) html = `<div class="notice">최근 새로고침이 실패했어요: ${esc(S.error.message)} (잠시 뒤 다시 시도해요)</div>` + html;
   // 입력 중인 내용 보존
@@ -617,6 +699,8 @@ function viewHome() {
     </a>`;
   }).join('');
   h += `<div class="sec"><h2>프로젝트</h2><a class="more" href="#/settings">프로젝트 구분 바꾸기</a></div><div class="grid g4">${cards || '<div class="empty">아직 자료가 없어요</div>'}</div>`;
+  const accs = accountsCard(routines.filter((r) => r.status !== 'completed'));
+  if (accs) h += `<div class="sec"><h2>게시 계정 바로가기</h2><span class="muted small">루틴이 글을 올리는 인스타·블로그 계정 화면으로 열려요</span><a class="more" href="#/routines">루틴 정리 ›</a></div>${accs}`;
 
   // 다음 12시간 + 최근 기록
   const upItems = [];
@@ -737,16 +821,21 @@ function viewProject(pid) {
   h += `<div><div class="sec"><h2>업무지시</h2><a class="more" href="#/orders">전체</a></div><div class="card">${cmds.length ? cmds.slice(0, 6).map(orderItem).join('') : '<div class="pad muted">아직 보낸 지시가 없어요</div>'}</div></div>`;
   h += `</div>`;
 
+  // 게시 계정
+  const pacc = accountsCard(rs);
+  if (pacc) h += `<div class="sec"><h2>게시 계정 바로가기</h2></div>${pacc}`;
   // 루틴
-  h += `<div class="sec"><h2>루틴</h2><span class="muted small">${rs.length}개</span></div>`;
+  const pend = pendingDeletes();
+  h += `<div class="sec"><h2>루틴</h2><span class="muted small">${rs.length}개</span><a class="more" href="#/routines">루틴 정리(한꺼번에 삭제) ›</a></div>`;
   if (rs.length) {
-    h += `<div class="card tbl-wrap"><table class="rt"><thead><tr><th>이름</th><th>다음 실행</th><th>최근 결과</th><th class="hide-m">7일</th><th class="hide-m">컴퓨터</th></tr></thead><tbody>${rs.map((r) => `
+    h += `<div class="card tbl-wrap"><table class="rt"><thead><tr><th>이름</th><th>다음 실행</th><th>최근 결과</th><th class="hide-m">7일</th><th class="hide-m">컴퓨터</th><th></th></tr></thead><tbody>${rs.map((r) => `
       <tr class="click" data-act="routine" data-key="${esc(r.key)}">
-        <td><div class="nm">${esc(r.name)}</div><div class="small muted">${esc(describeRule(r.rrule))}${r.status !== 'active' ? ` · <span class="badge b-gray">${r.status === 'paused' ? '꺼짐' : r.status === 'completed' ? '끝남' : esc(r.status)}</span>` : ''}</div></td>
+        <td><div class="nm">${esc(r.name)}</div><div class="small muted">${esc(describeRule(r.rrule))}${r.status !== 'active' ? ` · <span class="badge b-gray">${r.status === 'paused' ? '꺼짐' : r.status === 'completed' ? '끝남' : esc(r.status)}</span>` : ''}</div>${linkChips(r)}</td>
         <td style="white-space:nowrap">${r.status === 'active' && r.next ? esc(fmtWhen(r.next)) : '<span class="muted">-</span>'}</td>
         <td>${r.last ? `${stBadge(r.last.st)}<div class="small muted" style="margin-top:3px">${esc(fmtAgo(r.last.end || r.last.start))}</div>` : '<span class="muted small">실행 기록 없음</span>'}</td>
         <td class="hide-m small">${r.runs7}회${r.err7 ? ` · <span style="color:var(--red)">오류 ${r.err7}</span>` : ''}</td>
         <td class="hide-m">${mtag(r.m)}</td>
+        <td class="rdel">${pend.has(r.key) ? '<span class="badge b-wait">삭제 대기</span>' : isOrderRoutine(r) ? '' : `<button class="btn sm danger" data-act="routine-del" data-key="${esc(r.key)}">삭제</button>`}</td>
       </tr>`).join('')}</tbody></table></div>`;
   } else h += `<div class="empty">이 프로젝트로 분류된 루틴이 없어요. 설정에서 구분 단어를 넣으면 자동으로 모여요.</div>`;
 
@@ -938,12 +1027,42 @@ function viewSettings() {
       <button class="btn danger" data-act="logout">이 브라우저에서 연결 끊기</button>
     </div>
     <p class="hint" style="margin-top:10px">연결 링크에는 열쇠가 들어 있어요. 본인 기기에서만 여세요.</p></div>`;
+  // 루틴 정리
+  h += `<div class="sec"><h2>루틴 정리</h2></div><div class="card pad" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><div style="flex:1 1 240px">필요 없는 루틴을 골라 한꺼번에 지워요. 지금 정리 후보 <b>${allRoutines().filter(isCleanCand).length}</b>개</div><a class="btn pri" href="#/routines">루틴 정리 열기</a></div>`;
   // 프로젝트
   h += `<div class="sec"><h2>프로젝트 구분</h2><button class="btn sm" data-act="pj-new" style="margin-left:auto">프로젝트 추가</button></div>
     <p class="hint" style="margin:-4px 0 10px">루틴·작업 이름에 '구분 단어'가 들어 있으면 그 프로젝트로 모여요. 여러 개가 맞으면 더 긴 단어가 이겨요.</p>
     <div class="card tbl-wrap"><table class="rt"><thead><tr><th>프로젝트</th><th>구분 단어</th><th class="hide-m">루틴</th><th></th></tr></thead><tbody>
     ${projectsList().map((p) => `<tr><td>${pjBadge(p)}</td><td class="small">${esc((p.kw || []).join(', ')) || '<span class="muted">(나머지 전부)</span>'}</td><td class="hide-m small">${allRoutines().filter((r) => r.pj.id === p.id).length}</td><td style="text-align:right"><button class="btn sm" data-act="pj-edit" data-id="${esc(p.id)}">고치기</button></td></tr>`).join('')}
     </tbody></table></div>`;
+  return h;
+}
+
+function viewRoutines() {
+  const C = S.ui.clean;
+  const all = allRoutines();
+  const pend = pendingDeletes();
+  const cand = all.filter(isCleanCand);
+  const pool = C.f === 'cand' ? cand : C.f === 'on' ? all.filter((r) => r.status === 'active') : all;
+  const rs = pool.slice().sort((a, b) => (a.m.localeCompare(b.m)) || (a.status === b.status ? a.name.localeCompare(b.name, 'ko') : a.status === 'active' ? 1 : -1));
+  for (const k of [...C.sel]) if (!all.some((r) => r.key === k) || pend.has(k)) C.sel.delete(k);
+  const selectable = rs.filter((r) => !isOrderRoutine(r) && !pend.has(r.key));
+  const allOn = selectable.length && selectable.every((r) => C.sel.has(r.key));
+  const n = C.sel.size;
+  let h = `<h1 class="page">루틴 정리</h1><p class="sub">필요 없는 루틴을 골라 한꺼번에 지워요. 삭제 요청은 그 루틴이 있는 컴퓨터의 업무지시함 확인(15분마다) 때 처리돼요.</p>`;
+  h += `<div class="chips" style="margin-bottom:12px">
+    <button class="chip ${C.f === 'cand' ? 'on' : ''}" data-act="cf" data-v="cand">정리 후보 ${cand.length}</button>
+    <button class="chip ${C.f === 'on' ? 'on' : ''}" data-act="cf" data-v="on">켜진 루틴 ${all.filter((r) => r.status === 'active').length}</button>
+    <button class="chip ${C.f === 'all' ? 'on' : ''}" data-act="cf" data-v="all">전체 ${all.length}</button></div>`;
+  if (C.f === 'cand') h += `<p class="hint" style="margin:-4px 0 10px">정리 후보: 한 번 돌고 끝난 루틴, 꺼 둔 루틴, 켜져 있지만 다음 실행이 없는 루틴</p>`;
+  if (pend.size) h += `<div class="notice info">삭제 대기 ${pend.size}개: 다음 업무지시함 확인 때 지워져요. 마음이 바뀌면 업무지시 탭에서 그 지시를 취소하면 돼요.</div>`;
+  h += `<div class="clean-bar card"><label class="small" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-act="csel-all" ${allOn ? 'checked' : ''} ${selectable.length ? '' : 'disabled'}>보이는 것 모두 선택</label><span class="small muted">${n}개 선택</span><button class="btn pri del" data-act="csel-del" ${n ? '' : 'disabled'}>선택한 ${n}개 삭제</button></div>`;
+  if (!rs.length) return h + '<div class="empty">해당하는 루틴이 없어요</div>';
+  h += `<div class="card list clean-list">${rs.map((r) => {
+    const locked = isOrderRoutine(r) || pend.has(r.key);
+    const last = r.last ? `마지막 실행 ${fmtAgo(r.last.end || r.last.start)}` : '실행 기록 없음';
+    return `<label class="item ${locked ? 'locked' : ''}"><input type="checkbox" data-act="csel" data-key="${esc(r.key)}" ${C.sel.has(r.key) ? 'checked' : ''} ${locked ? 'disabled' : ''}><div class="main"><div class="ttl">${esc(r.name)}</div><div class="desc">${pend.has(r.key) ? '<span class="badge b-wait">삭제 대기</span> ' : ''}${rStatusBadge(r)} ${pjBadge(r.pj)} ${mtag(r.m)} <span class="small muted">${esc(describeRule(r.rrule))} · ${esc(last)} · 7일 ${r.runs7}회</span>${isOrderRoutine(r) ? ' <span class="small muted">(업무지시함 루틴은 여기서 못 지워요)</span>' : ''}</div>${linkChips(r)}</div><button type="button" class="btn sm" data-act="routine" data-key="${esc(r.key)}">보기</button></label>`;
+  }).join('')}</div>`;
   return h;
 }
 
@@ -1006,10 +1125,12 @@ function modalRoutine(key) {
     <dt>다음 실행</dt><dd>${r.status === 'active' && r.next ? esc(fmtWhen(r.next)) : '-'}</dd>
     <dt>컴퓨터</dt><dd>${esc(machineLabel(r.m))}</dd>
     <dt>최근 7일</dt><dd>${r.runs7}회 실행${r.err7 ? `, 오류 ${r.err7}회` : ''}</dd>
-    <dt>권한·모델</dt><dd class="small">${esc(r.perm || '-')} · ${esc(r.model || '-')}</dd></dl>
+    <dt>권한·모델</dt><dd class="small">${esc(r.perm || '-')} · ${esc(r.model || '-')}</dd>
+    <dt>게시 계정</dt><dd>${linkChips(r) || '<span class="muted small">없음</span>'}
+      <form class="form links-form" data-form="links" data-id="${esc(r.id)}"><div class="row" style="gap:6px;align-items:center"><input class="in" name="links" value="${esc(linkSpecs(r).join(', '))}" placeholder="@인스타아이디, blog:블로그아이디" style="flex:1 1 200px;padding:7px 10px"><button class="btn sm" type="submit">저장</button></div><span class="hint">인스타는 @아이디, 네이버 블로그는 blog:아이디, 그 밖의 블로그는 https://주소. 쉼표로 여러 개.</span></form></dd></dl>
     ${r.last ? `<div class="sec"><h2 style="font-size:15px">최근 결과</h2>${stBadge(r.last.st)}<span class="muted small">${esc(fmtAgo(r.last.end || r.last.start))}</span></div><div class="pre">${esc(r.last.sum || '(요약 없음)')}</div>` : ''}
     ${logs.length ? `<div class="sec"><h2 style="font-size:15px">지난 실행</h2></div><div class="card list">${logs.map(logItem).join('')}</div>` : ''}
-    <div class="foot"><button class="btn" data-act="order-about" data-key="${esc(r.key)}">이 루틴에 대해 업무지시</button><button class="btn pri" data-act="close">닫기</button></div>`, true);
+    <div class="foot">${pendingDeletes().has(r.key) ? '<span class="badge b-wait l">삭제 대기 중</span>' : isOrderRoutine(r) ? '' : `<button class="btn danger l" data-act="routine-del" data-key="${esc(r.key)}">이 루틴 삭제</button>`}<button class="btn" data-act="order-about" data-key="${esc(r.key)}">이 루틴에 대해 업무지시</button><button class="btn pri" data-act="close">닫기</button></div>`, true);
 }
 function modalLog(id) {
   const e = allLogs().find((x) => x.id === id);
@@ -1062,6 +1183,8 @@ async function copyText(t, okMsg) {
 
 // ---------- 이벤트 ----------
 document.addEventListener('click', async (ev) => {
+  if (ev.target.closest('a.acc, a.accrow')) return; // 계정 링크는 그대로 새 창으로
+  if (ev.target.closest('.links-form')) return;
   const el = ev.target.closest('[data-act]');
   if (!el) { if (ev.target.id === 'modal') closeModal(); return; }
   const act = el.dataset.act;
@@ -1069,7 +1192,11 @@ document.addEventListener('click', async (ev) => {
     if (act === 'close') closeModal();
     else if (act === 'log') modalLog(el.dataset.id);
     else if (act === 'blk-range') { S.ui.blk.range = el.dataset.k; render(); }
-    else if (act === 'routine') modalRoutine(el.dataset.key);
+    else if (act === 'routine') { ev.preventDefault(); modalRoutine(el.dataset.key); }
+    else if (act === 'routine-del') { ev.stopPropagation(); closeModal(); modalDelete([el.dataset.key]); }
+    else if (act === 'routine-del-go') { el.disabled = true; const keys = el.dataset.keys.split(',').filter(Boolean); await sendDeletes(keys); closeModal(); toast(`삭제 요청을 보냈어요 (${keys.length}개). 15분 안에 처리돼요`); render(); }
+    else if (act === 'cf') { S.ui.clean.f = el.dataset.v; render(); }
+    else if (act === 'csel-del') { modalDelete([...S.ui.clean.sel]); }
     else if (act === 'order-new') modalOrder(el.dataset.pj);
     else if (act === 'order-about') { const r = allRoutines().find((x) => x.key === el.dataset.key); closeModal(); modalOrder(r.pj.id, `'${r.name}' 루틴 관련: `); }
     else if (act === 'tpl') { const ta = el.closest('form').querySelector('textarea[name=text]'); ta.value = el.dataset.t; ta.focus(); }
@@ -1102,6 +1229,8 @@ document.addEventListener('change', async (ev) => {
     else if (act === 'blk-chat') { S.ui.blk.chat = el.checked; render(); }
     else if (act === 'lfs') { S.ui.logFilter.sub = el.checked; render(); }
     else if (act === 'calpj') { S.ui.calPj = el.value; render(); }
+    else if (act === 'csel') { if (el.checked) S.ui.clean.sel.add(el.dataset.key); else S.ui.clean.sel.delete(el.dataset.key); render(); }
+    else if (act === 'csel-all') { document.querySelectorAll('input[data-act="csel"]:not(:disabled)').forEach((x) => { if (el.checked) S.ui.clean.sel.add(x.dataset.key); else S.ui.clean.sel.delete(x.dataset.key); }); render(); }
     else if (act === 'assign') { const id = el.dataset.id, v = el.value; await mutateProjects((d) => { d.assign = d.assign || {}; d.assign[id] = v; }, '루틴 프로젝트 지정'); toast('프로젝트를 바꿨어요'); render(); modalRoutine(allRoutines().find((r) => r.id === id).key); }
   } catch (e) { toast(e.message || String(e), true); }
 });
@@ -1161,6 +1290,15 @@ document.addEventListener('submit', async (ev) => {
       closeModal();
       toast('저장했어요');
       render();
+    } else if (f.dataset.form === 'links') {
+      const id = f.dataset.id;
+      const specs = String(fd.links || '').split(/[,\n\s]+/).map((s) => s.trim()).filter(Boolean);
+      const bad = specs.filter((s) => !parseLink(s));
+      if (bad.length) throw new Error('알아볼 수 없는 계정: ' + bad.join(', ') + ' (@아이디, blog:아이디, https://주소)');
+      await mutateLinks((d) => { if (specs.length) d.routines[id] = specs; else delete d.routines[id]; }, '게시 계정 링크');
+      toast('게시 계정을 저장했어요');
+      render();
+      const rr = allRoutines().find((r) => r.id === id); if (rr) modalRoutine(rr.key);
     } else if (f.dataset.form === 'project') {
       const id = f.dataset.id;
       const kw = fd.kw.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
