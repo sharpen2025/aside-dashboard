@@ -10,6 +10,10 @@
 //   node dash.mjs claim ID           업무지시를 '진행 중'으로 표시 (다른 기기와 겹치지 않게)
 //   node dash.mjs finish ID ok|fail FILE   결과(FILE 내용, - 이면 표준입력)를 적고 완료 표시
 //   node dash.mjs check              설정과 토큰, 저장소 연결 확인
+//   node dash.mjs show ID            업무지시 전체 내용(JSON) 보기
+//   node dash.mjs spec 루틴ID          이 컴퓨터 루틴의 설정·지시문·루틴 기억을 JSON으로 출력(백업·옮기기용)
+//   node dash.mjs send 기기 FILE [--kind K] [--project P] [--after ID]   다른 기기(또는 any)에 업무지시 보내기
+//   node dash.mjs export-move ID     '루틴 옮기기' 지시 처리: 백업 + 받는 기기에 '루틴 받기' + 이 기기에 '마무리' 지시 만들기
 //
 // 설정: 같은 폴더의 config.json, 토큰: config.tokenFile (기본: 같은 폴더의 token, 권한 600)
 
@@ -20,7 +24,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.0.2';
+const VERSION = '1.1.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.ADASH_CONFIG || path.join(HERE, 'config.json');
 const STATE_PATH = path.join(HERE, 'state.json');
@@ -230,7 +234,7 @@ function collect() {
   };
 
   // 루틴
-  const rows = q(`select id,name,rrule,status,next_run_at,paused_at,created_at,updated_at,session_config,type,deleted_at from routines`);
+  const rows = q(`select id,name,prompt,rrule,status,next_run_at,paused_at,created_at,updated_at,session_config,type,deleted_at from routines`);
   const runsByRoutine = new Map();
   for (const s of sessions) {
     if (!s.routine_id) continue;
@@ -264,6 +268,7 @@ function collect() {
       perm: sc.permissionMode || null,
       model: sc.model ? `${sc.model.modelId || ''}${sc.model.thinkingLevel ? '/' + sc.model.thinkingLevel : ''}` : null,
       created: toMs(r.created_at),
+      pv: String(r.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 220),
       last,
       runs24: runs.filter((s) => toMs(s.created_at) > now - day).length,
       err7: runs.filter((s) => toMs(s.created_at) > now - 7 * day && s.status === 'errored').length,
@@ -531,16 +536,29 @@ async function listCommands() {
 
 async function runDue() {
   const now = Date.now();
-  const list = (await listCommands()).filter(({ cmd }) =>
+  const list0 = (await listCommands()).filter(({ cmd }) =>
     cmd.status === 'pending' &&
     (!cmd.target || cmd.target === 'any' || cmd.target === cfg.machine) &&
     (!cmd.runAt || toMs(cmd.runAt) <= now));
+  // after: 앞 단계 지시가 끝난(완료·실패·취소) 뒤에만 처리
+  const list = [];
+  for (const it of list0) {
+    if (!it.cmd.after) { list.push(it); continue; }
+    const f = await getFile(`commands/${it.cmd.after}.json`);
+    const prev = f ? parseJson(f.text, null) : null;
+    const pst = prev ? prev.status : 'missing';
+    if (pst === 'pending' || pst === 'running') continue;
+    it.prev = { id: it.cmd.after, status: pst, result: prev && prev.result ? String(prev.result).slice(0, 1500) : '' };
+    list.push(it);
+  }
   if (!list.length) { console.log('NO_COMMANDS'); return; }
   list.sort((a, b) => (toMs(a.cmd.runAt || a.cmd.createdAt) || 0) - (toMs(b.cmd.runAt || b.cmd.createdAt) || 0));
   console.log(`처리할 업무지시 ${list.length}건 (${cfg.label})`);
-  for (const { cmd } of list) {
+  for (const { cmd, prev } of list) {
     console.log('---');
     console.log(`ID: ${cmd.id}`);
+    if (cmd.kind) console.log(`종류: ${cmd.kind}`);
+    if (prev) console.log(`앞 단계: ${prev.id} → ${prev.status}${prev.result ? `\n앞 단계 결과:\n${prev.result}` : ''}`);
     console.log(`프로젝트: ${cmd.projectName || cmd.projectId || '미지정'}`);
     console.log(`보낸 시각: ${new Date(toMs(cmd.createdAt) + KST).toISOString().slice(0, 16).replace('T', ' ')} (KST)`);
     if (cmd.runAt) console.log(`예약 시각: ${new Date(toMs(cmd.runAt) + KST).toISOString().slice(0, 16).replace('T', ' ')} (KST)`);
@@ -592,14 +610,156 @@ async function runCheck() {
   console.log('데이터 저장소:', r.status === 200 ? `${r.json.full_name} 연결됨 (비공개: ${r.json.private})` : '연결 실패 ' + r.status);
 }
 
+// ---------- 루틴 옮기기·합치기 도우미 (1.1.0) ----------
+function newCmdId() {
+  const d = new Date(Date.now() + KST).toISOString();
+  return `c${d.slice(0, 10).replace(/-/g, '')}-${d.slice(11, 19).replace(/:/g, '')}-${crypto.randomBytes(3).toString('hex').slice(0, 4)}`;
+}
+async function putCommand(cmd) {
+  await putFile(`commands/${cmd.id}.json`, JSON.stringify(cmd, null, 1) + '\n', `업무지시 ${cmd.kind || ''} ${cmd.id}`.replace(/\s+/g, ' '));
+  return cmd;
+}
+async function runShow(id) {
+  const f = await getFile(`commands/${id}.json`);
+  if (!f) { console.log('NOT_FOUND ' + id); return; }
+  console.log(f.text.trim());
+}
+
+// 이 컴퓨터 루틴의 전체 설정. 지시문이 읽게 된 작은 지시 파일(.md/.txt/.json)과 루틴 기억(MEMORY.md)도 함께 담는다.
+function readSpec(id) {
+  const root = findAsideRoot();
+  const db = new DatabaseSync(path.join(root, 'state.db'), { readOnly: true });
+  const r = db.prepare(`select id,name,prompt,rrule,status,parent_session_id,project_id,channel_id,metadata,session_config,deleted_at from routines where id=?`).get(id);
+  db.close();
+  if (!r) return null;
+  const sc = parseJson(r.session_config, {}) || {};
+  const memPath = path.join(root, 'memory', 'routines', id, 'MEMORY.md');
+  let memory = '';
+  try { memory = fs.readFileSync(memPath, 'utf8'); } catch {}
+  const files = [];
+  const seen = new Set();
+  for (const m of String(r.prompt || '').matchAll(/(\/Users\/[^\s"'`)<>\]]+?\.(?:md|txt|json))(?=[\s"'`)<>\],.]|$)/g)) {
+    const p = m[1];
+    if (seen.has(p)) continue; seen.add(p);
+    try { const st = fs.statSync(p); if (st.isFile() && st.size <= 60000) files.push({ path: p, text: fs.readFileSync(p, 'utf8') }); else files.push({ path: p, skipped: st.isFile() ? `크기 ${st.size}바이트라 담지 않음` : '파일 아님' }); }
+    catch { files.push({ path: p, skipped: '이 컴퓨터에 없음' }); }
+    if (files.length >= 8) break;
+  }
+  return {
+    id: r.id, name: r.name, rrule: r.rrule, status: r.status, deleted: !!r.deleted_at,
+    model: sc.model || null, permissionMode: sc.permissionMode || null, sessionConfig: sc,
+    parentSessionId: r.parent_session_id || null, channelId: r.channel_id || null,
+    machine: cfg.machine, machineLabel: cfg.label, accountRoot: root,
+    prompt: r.prompt, memory, memoryPath: memPath, files, exportedAt: new Date().toISOString(),
+  };
+}
+function runSpec(id) {
+  const s = readSpec(id);
+  if (!s) { console.log('NOT_FOUND ' + id); process.exitCode = 1; return; }
+  console.log(JSON.stringify(s, null, 1));
+}
+
+function argOf(args, name) { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; }
+async function runSend(args) {
+  const target = args[0], file = args[1];
+  if (!target || !file) throw new Error('사용법: send 기기 FILE [--kind K] [--project P] [--after ID]');
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : file;
+  const cmd = { id: newCmdId(), createdAt: new Date().toISOString(), projectId: argOf(args, '--project') || 'ops', projectName: argOf(args, '--project-name') || '루틴 관리', target, runAt: null, text: text.trim(), status: 'pending', from: 'agent:' + cfg.machine };
+  const k = argOf(args, '--kind'); if (k) cmd.kind = k;
+  const a = argOf(args, '--after'); if (a) cmd.after = a;
+  await putCommand(cmd);
+  console.log(`SENT ${cmd.id} → ${target}`);
+}
+
+const MACHINE_LABEL = { mini: '맥미니', macbook: '맥북' };
+function importText(src, dst, moveId, cleanupId, specs) {
+  const L = [];
+  L.push(`[루틴 받기] ${src.label}에서 옮겨 오는 루틴 ${specs.length}개를 이 컴퓨터(${dst})에 만들어 주세요. 사용자가 업무 관제실에서 확인창을 거쳐 요청한 '루틴 옮기기'(지시 ${moveId})의 두 번째 단계예요.`);
+  L.push(`원래 루틴은 ${src.label}에서 이미 꺼져 있어요(같은 일이 두 번 돌지 않게). 여기서 만들기가 끝나면 ${src.label}의 마무리 지시(${cleanupId})가 원래 루틴을 지워요.`);
+  L.push('');
+  L.push('처리 순서');
+  L.push(`1) 아래 루틴마다 같은 이름·주기(rrule)·모델로 새 루틴을 만들어요. routine_update 도구가 이 세션에 없으면 notify_parent로 부모 세션에 이 지시 ID와 내용을 넘겨 만들기를 맡기고, 부모가 만든 뒤 dash.mjs finish 로 끝내요.`);
+  L.push(`2) 지시문 속 경로는 이 컴퓨터 경로로 바꿔요. ${src.label} 계정 폴더는 ${specs[0] ? specs[0].accountRoot : ''} 이에요. '함께 온 파일'은 같은 자리(바꾼 경로)에 저장하고, 이미 있으면 덮어쓰지 말고 내용이 다를 때만 .from_${src.machine} 붙여 저장해요.`);
+  L.push('3) 루틴 기억이 있으면 새 루틴 ID의 memory/routines/<새ID>/MEMORY.md 로 옮겨 적어요.');
+  L.push("4) 지시문이 쓰는 작업 폴더·스크립트가 이 컴퓨터에 없거나, 게시할 사이트(인스타·네이버 등)에 이 컴퓨터 브라우저가 로그인돼 있지 않으면 결과에 '확인 필요: ...'로 적어요. 루틴은 만들되, 그런 경우 꺼 둔 채로 만들고 이유를 적어요.");
+  L.push(`5) 결과 파일 첫 줄에 'CREATED 원래ID=새ID' 를 루틴마다 적고(마무리 단계가 이 줄을 봐요), 다 만들었으면 finish <이 지시 ID> ok, 하나도 못 만들었으면 fail 로 끝내요.`);
+  for (const s of specs) {
+    L.push('');
+    L.push(`===== 루틴: ${s.name} (원래 ID ${s.id}) =====`);
+    L.push(`주기(rrule): ${String(s.rrule).replace(/\n/g, ' / ')}`);
+    L.push(`모델: ${s.model ? JSON.stringify(s.model) : '기본'} · 권한: ${s.permissionMode || '기본'}`);
+    L.push('----- 지시문 시작 -----');
+    L.push(s.prompt);
+    L.push('----- 지시문 끝 -----');
+    if (s.memory) { L.push('----- 루틴 기억(MEMORY.md) 시작 -----'); L.push(s.memory.slice(0, 20000)); L.push('----- 루틴 기억 끝 -----'); }
+    for (const f of s.files) {
+      if (f.skipped) { L.push(`(함께 못 온 파일: ${f.path} - ${f.skipped})`); continue; }
+      L.push(`----- 함께 온 파일: ${f.path} -----`); L.push(f.text); L.push('----- 파일 끝 -----');
+    }
+  }
+  return L.join('\n');
+}
+function cleanupText(src, dst, moveId, importId, specs) {
+  return [
+    `[루틴 옮기기 마무리] ${dst}의 '루틴 받기'(지시 ${importId})가 끝난 뒤 처리하는 마지막 단계예요(처음 요청: ${moveId}, 사용자가 확인창을 거쳐 보냄).`,
+    '대상(이 컴퓨터에서 꺼 둔 원래 루틴):',
+    ...specs.map((s) => `- ${s.name} (ID ${s.id}) 백업: moved_routines/${s.id}.json`),
+    '',
+    `1) '앞 단계' 줄의 상태와 결과를 봐요(더 필요하면 node dash.mjs show ${importId}).`,
+    "2) 앞 단계가 done 이고 결과에 'CREATED 원래ID=새ID' 가 있는 루틴은 이 컴퓨터에서 삭제해요(백업 있음). CREATED 줄이 없는 루틴은 지우지 말고 다시 켜요.",
+    "3) 앞 단계가 failed·cancelled·missing 이면 위 루틴을 모두 다시 켜고(일시정지 해제) 결과에 '옮기기 실패, 원래 자리에서 다시 켬'이라고 적어요.",
+    '4) 삭제·켜기는 routine_update 도구로 하고, 이 세션에 없으면 notify_parent로 부모 세션에 맡긴 뒤 부모가 확인하고 dash.mjs finish 로 끝내요.',
+  ].join('\n');
+}
+
+// '루틴 옮기기' 지시(kind routine-move)를 처리: 백업하고, 받는 컴퓨터에 '루틴 받기', 이 컴퓨터에 '마무리' 지시를 만든다.
+// 받기는 이 지시가 끝난(=원래 루틴을 끈) 뒤에, 마무리는 받기가 끝난 뒤에 처리된다(after).
+async function runExportMove(id) {
+  const f = await getFile(`commands/${id}.json`);
+  if (!f) throw new Error('업무지시를 찾지 못함: ' + id);
+  const cmd = JSON.parse(f.text);
+  if (cmd.kind !== 'routine-move') throw new Error('루틴 옮기기 지시가 아님: ' + (cmd.kind || '일반'));
+  if (cmd.exported) { console.log(`ALREADY_EXPORTED import=${cmd.exported.importId} cleanup=${cmd.exported.cleanupId}`); return; }
+  const to = cmd.to;
+  if (!to || to === cfg.machine) throw new Error('옮길 컴퓨터가 없거나 이 컴퓨터와 같음');
+  const dir = path.join(HERE, 'moved_routines');
+  fs.mkdirSync(dir, { recursive: true });
+  const specs = [], missing = [];
+  for (const r of cmd.routines || []) {
+    if (r.m && r.m !== cfg.machine) continue;
+    const s = readSpec(r.id);
+    if (!s || s.deleted) { missing.push(r.id); continue; }
+    fs.writeFileSync(path.join(dir, `${r.id}.json`), JSON.stringify(s, null, 1));
+    specs.push(s);
+  }
+  if (!specs.length) throw new Error('옮길 루틴을 이 컴퓨터에서 찾지 못함: ' + missing.join(', '));
+  const dstLabel = MACHINE_LABEL[to] || to;
+  const importId = newCmdId();
+  await sleep(1100);
+  const cleanupId = newCmdId();
+  const base = { createdAt: new Date().toISOString(), projectId: cmd.projectId || 'ops', projectName: cmd.projectName || '루틴 관리', runAt: null, status: 'pending', from: 'agent:' + cfg.machine, moveId: id, routines: specs.map((s) => ({ id: s.id, name: s.name, m: cfg.machine })) };
+  await putCommand({ ...base, id: importId, kind: 'routine-import', target: to, after: id, source: cfg.machine, cleanupId, text: importText({ label: cfg.label, machine: cfg.machine }, dstLabel, id, cleanupId, specs) });
+  await putCommand({ ...base, id: cleanupId, kind: 'routine-move-cleanup', target: cfg.machine, after: importId, text: cleanupText({ label: cfg.label }, dstLabel, id, importId, specs) });
+  await updateCommand(id, (c) => ({ ...c, exported: { importId, cleanupId, at: new Date().toISOString(), backups: specs.map((s) => `moved_routines/${s.id}.json`) } }));
+  console.log(`EXPORTED ${specs.length}개 → ${dstLabel}`);
+  console.log(`백업: ${specs.map((s) => path.join(dir, s.id + '.json')).join(', ')}`);
+  console.log(`받기 지시: ${importId} (이 지시 ${id}가 끝나면 ${dstLabel}에서 처리)`);
+  console.log(`마무리 지시: ${cleanupId} (받기가 끝나면 이 컴퓨터에서 처리)`);
+  if (missing.length) console.log(`못 찾은 루틴: ${missing.join(', ')}`);
+}
+
 const [cmd, ...rest] = process.argv.slice(2);
 try {
   if (cmd === 'collect') await runCollect(rest);
+  else if (cmd === 'show') await runShow(rest[0]);
+  else if (cmd === 'spec') runSpec(rest[0]);
+  else if (cmd === 'send') await runSend(rest);
+  else if (cmd === 'export-move') await runExportMove(rest[0]);
   else if (cmd === 'due') await runDue();
   else if (cmd === 'claim') await runClaim(rest[0]);
   else if (cmd === 'finish') await runFinish(rest[0], rest[1], rest[2]);
   else if (cmd === 'check') await runCheck();
-  else { console.log('사용법: node dash.mjs collect|due|claim ID|finish ID ok|fail FILE|check'); process.exit(1); }
+  else { console.log('사용법: node dash.mjs collect|due|claim ID|finish ID ok|fail FILE|check|show ID|spec 루틴ID|send 기기 FILE [--kind K] [--project P] [--after ID]|export-move ID'); process.exit(1); }
 } catch (e) {
   console.error('오류:', e.message);
   process.exit(2);
