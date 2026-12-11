@@ -24,7 +24,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.ADASH_CONFIG || path.join(HERE, 'config.json');
 const STATE_PATH = path.join(HERE, 'state.json');
@@ -466,6 +466,7 @@ async function runCollect(args) {
 async function selfUpdate() {
   if (cfg.autoUpdate === false) return;
   const st = readJson(STATE_PATH, {});
+  await syncRoutineGuide(st.lastUpdateCheck && Date.now() - st.lastUpdateCheck < 3600e3);
   if (st.lastUpdateCheck && Date.now() - st.lastUpdateCheck < 3600e3) return;
   st.lastUpdateCheck = Date.now(); writeJson(STATE_PATH, st);
   try {
@@ -479,6 +480,22 @@ async function selfUpdate() {
     const me = fileURLToPath(import.meta.url);
     fs.writeFileSync(me + '.new', t); fs.copyFileSync(me, me + '.prev'); fs.renameSync(me + '.new', me);
     console.log(`수집기 새 버전으로 바꿈: ${VERSION} → ${m[1]} (다음 회차부터 적용)`);
+  } catch {}
+}
+
+// 업무지시 처리 절차(ROUTINE.md)를 공개 저장소 최신본으로 맞춤. 파일이 없거나 옛 형식이면 바로, 아니면 한 시간에 한 번.
+async function syncRoutineGuide(recent) {
+  try {
+    const dst = path.join(path.dirname(fileURLToPath(import.meta.url)), 'ROUTINE.md');
+    const cur = fs.existsSync(dst) ? fs.readFileSync(dst, 'utf8') : '';
+    if (recent && cur.startsWith('# 업무지시함 처리 절차')) return;
+    const r = await fetch('https://raw.githubusercontent.com/sharpen2025/aside-dashboard/main/agent/ROUTINE.md', { signal: AbortSignal.timeout(15000), cache: 'no-store' });
+    if (!r.ok) return;
+    const t = await r.text();
+    if (!t.startsWith('# 업무지시함 처리 절차') || t === cur) return;
+    if (cur) fs.writeFileSync(dst + '.prev', cur);
+    fs.writeFileSync(dst, t);
+    console.log('업무지시 처리 절차(ROUTINE.md)를 최신본으로 바꿈');
   } catch {}
 }
 

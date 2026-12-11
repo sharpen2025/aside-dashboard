@@ -13,6 +13,7 @@
 - https://raw.githubusercontent.com/sharpen2025/aside-dashboard/main/agent/dash.mjs
 - https://raw.githubusercontent.com/sharpen2025/aside-dashboard/main/agent/install-launchd.sh
 - https://raw.githubusercontent.com/sharpen2025/aside-dashboard/main/agent/ROUTINE.md
+- https://raw.githubusercontent.com/sharpen2025/aside-dashboard/main/agent/ROUTINE_PROMPT.md
 
 ## 2. 설정 파일
 작업 폴더에 `config.json`:
@@ -40,7 +41,7 @@ cd <작업 폴더> && ~/.aside/runtime/bin/node dash.mjs check
 - 이름: `업무지시함 확인 (맥북, 15분마다)`  (이름에 '업무지시함'이 꼭 들어가야 대시보드가 알아본다)
 - 주기: `RRULE:FREQ=DAILY;BYHOUR=0,1,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23;BYMINUTE=0,15,30,45` (밤 2~6시는 쉼)
 - 알림: 끔
-- 지시문: `ROUTINE.md` 의 내용에서 `{기기}`=맥북, `{폴더}`=작업 폴더 절대경로, `{node}`=node 절대경로로 바꾼 것.
+- 지시문: `ROUTINE_PROMPT.md` 의 내용에서 `{기기}`=맥북, `{폴더}`=작업 폴더 절대경로, `{node}`=node 절대경로로 바꾼 것. (`ROUTINE.md` 는 지시가 있을 때 루틴이 읽는 처리 절차라 지시문에 넣지 않는다.)
 
 ## 5. 1분마다 자동 갱신 (선택, 사용자가 한 번 실행)
 Aside 안에서는 `~/Library/LaunchAgents` 에 쓸 수 없으니, 사용자에게 맥북 터미널에서 아래 한 줄을 실행해 달라고 안내한다.
