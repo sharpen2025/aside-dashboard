@@ -365,3 +365,10 @@ table.rt td.rdel{text-align:right;white-space:nowrap;width:1%}
 .keep-list .item{cursor:pointer;align-items:center}
 .keep-list .item input[type=radio]{width:18px;height:18px;flex:0 0 auto;accent-color:var(--brand)}
 @media (max-width:640px){.clean-bar .cb-btns{margin-left:0;width:100%}.clean-bar .cb-btns .btn{flex:1 1 auto}}
+
+/* 막힌 곳 처리 표시 (2026-12-12) */
+table.bt tr.res-done td{opacity:.62}
+table.bt tr.res-done td.st,table.bt tr.res-done td.why .res-note{opacity:1}
+table.bt td.st .was{margin-top:3px;font-size:11px}
+table.bt .res-note{margin-top:5px;color:var(--green);font-size:12.5px}
+table.bt .res-act{margin-top:6px}

@@ -720,7 +720,7 @@ async function sync(force) {
     S.tree = tree;
     const need = [];
     for (const p of Object.keys(tree)) {
-      if (/^status\/[^/]+\.json$/.test(p) || p === 'projects.json' || p === 'schedules.json' || p === 'links.json' || /^commands\/[^/]+\.json$/.test(p)) need.push(p);
+      if (/^status\/[^/]+\.json$/.test(p) || p === 'projects.json' || p === 'schedules.json' || p === 'links.json' || p === 'resolved.json' || /^commands\/[^/]+\.json$/.test(p)) need.push(p);
     }
     need.push(...wantedLogPaths());
     const todo = need.filter((p) => S.loaded[p] !== tree[p]);
@@ -734,12 +734,14 @@ async function sync(force) {
       else if (p === 'projects.json') { if (data && Array.isArray(data.list)) { S.projects = data; S.projectsSha = tree[p]; } }
       else if (p === 'schedules.json') { if (data) { S.schedules = Object.assign({ items: [] }, data); S.schedulesSha = tree[p]; } }
       else if (p === 'links.json') { if (data) { S.links = Object.assign({ routines: {} }, data); S.linksSha = tree[p]; } }
+      else if (p === 'resolved.json') { if (data) { S.resolved = Object.assign({ items: {} }, data); S.resolvedSha = tree[p]; } }
       else if (p.startsWith('commands/')) { if (data) S.commands[p] = data; }
       else if (p.startsWith('logs/')) { if (data) S.logs[p] = data.entries || []; }
     }));
     if (!tree['projects.json']) S.projectsSha = null;
     if (!tree['schedules.json']) S.schedulesSha = null;
     if (!tree['links.json']) S.linksSha = null;
+    if (!tree['resolved.json']) S.resolvedSha = null;
     S.error = null;
     S.lastSync = Date.now();
   } catch (e) {
@@ -819,7 +821,7 @@ function render() {
   const icon = (a) => (a.querySelector('svg.ti') ? a.querySelector('svg.ti').outerHTML : '');
   ot.innerHTML = icon(ot) + '<span class="tl">업무지시</span><span class="ts">지시</span>' + (pend ? `<span class="cnt">${pend}</span>` : '');
   const bk = document.querySelector('#tabs a[data-tab="blocked"]');
-  if (bk) { const nb = blockedRows('1d', false).length; bk.innerHTML = icon(bk) + '<span class="tl">막힌 곳</span><span class="ts">막힌 곳</span>' + (nb ? `<span class="cnt err">${nb}</span>` : ''); }
+  if (bk) { const nb = openBlocked(blockedRows('1d', false)).length; bk.innerHTML = icon(bk) + '<span class="tl">막힌 곳</span><span class="ts">막힌 곳</span>' + (nb ? `<span class="cnt err">${nb}</span>` : ''); }
   const app = $('#app');
   const y = window.scrollY;
   let html = '';
@@ -871,7 +873,7 @@ function viewHome() {
   const now = Date.now();
   const up = upcoming(now, now + 12 * 3600e3);
   const routines = allRoutines();
-  const blk24 = blockedRows('1d', false);
+  const blk24 = openBlocked(blockedRows('1d', false));
 
   let h = `<h1 class="page">${esc(fmtDate(now))}</h1><p class="sub">맥미니와 맥북의 자동 작업을 한곳에서 봐요. 20초마다 새로 불러와요.</p>`;
   const dgH = dupGroups().filter((g) => g.type === 'dup' || g.type === 'overlap');
@@ -960,6 +962,49 @@ function blockOf(e) {
   for (const l of lines) if (BLK_RE.test(l) && !BLK_NEG.test(l)) return { type: 'block', why: l };
   return null;
 }
+// 처리 표시 (2026-12-12): resolved.json { items: { "<줄 키>": { st: "done"|"doing", note, at, by } } }
+// 손으로 표시한 것이 우선이고, 없으면 자동으로 판단한다.
+//  - 하루 4번 이상 도는 루틴: 오류 뒤에 같은 루틴이 정상으로 끝난 적이 있으면 처리됨 (빠진 일이 다음 회차에 채워지는 종류)
+//  - 멈춘 대화: 같은 대화에서 뒤에 정상으로 끝난 답이 있으면 처리됨
+function runsPerDay(rr) {
+  const s = String(rr || '');
+  const f = (s.match(/FREQ=(\w+)/) || [])[1] || '';
+  if (f === 'MINUTELY' || f === 'HOURLY') return 24;
+  const n = (k) => { const m = s.match(new RegExp(k + '=([\\d,]+)')); return m ? m[1].split(',').length : 1; };
+  if (f === 'DAILY') return n('BYHOUR') * n('BYMINUTE');
+  return 1;
+}
+function autoResolve(e) {
+  if (e.rid) {
+    const r = allRoutines().find((x) => x.id === e.rid && x.m === e.m);
+    if (!r || runsPerDay(r.rrule) < 4) return null;
+    const later = allLogs().filter((x) => x.rid === e.rid && x.m === e.m && x.t > e.t && x.st === 'ok' && !blockOf(x)).sort((p, q) => p.t - q.t)[0];
+    const lt = later ? later.t : r.last && r.last.st === 'ok' && r.last.start > e.t ? r.last.start : 0;
+    if (lt) return { st: 'done', note: `다음 회차(${blkWhen(lt)})에 정상으로 돌았어요`, auto: true };
+    return null;
+  }
+  if ((e.k === 'chat' || e.k === 'telegram') && e.st === 'aborted' && e.sid) {
+    const later = allLogs().find((x) => x.sid === e.sid && x.t > e.t && x.st === 'ok');
+    if (later) return { st: 'done', note: `같은 대화에서 이어서 끝났어요(${blkWhen(later.t)})`, auto: true };
+  }
+  return null;
+}
+function resolveOf(key, e) {
+  const m = S.resolved && S.resolved.items && S.resolved.items[key];
+  if (m) return m;
+  return e ? autoResolve(e) : null;
+}
+async function mutateResolved(fn, message) {
+  for (let i = 0; i < 4; i++) {
+    const cur = JSON.parse(JSON.stringify(S.resolved || { items: {} }));
+    cur.items = cur.items || {};
+    fn(cur.items);
+    try { S.resolvedSha = await saveJson('resolved.json', cur, message, S.resolvedSha); S.resolved = cur; return; }
+    catch (err) { if (err.code === 409 && i < 3) { await waitSync(); continue; } throw err; }
+  }
+}
+const openBlocked = (rows) => rows.filter((r) => !r.res || r.res.st !== 'done');
+
 function blockedRows(range, withChat) {
   const now = Date.now();
   const from = range === 'today' ? new Date(ymd(now) + 'T00:00:00+09:00').getTime() : range === '1d' ? now - DAY : now - 3 * DAY;
@@ -970,36 +1015,45 @@ function blockedRows(range, withChat) {
     if (/(결과 보고|루틴 점검)/.test(e.title || '')) continue; // 다른 작업 결과를 모아 알려 주는 보고는 원래 작업과 겹치므로 뺌
     if (!withChat && (e.k === 'chat' || e.k === 'telegram') && e.st === 'ok') continue;
     const b = blockOf(e);
-    if (b) rows.push({ t: e.t, title: e.title, pj: e.pj, m: e.m, type: b.type, why: b.why, id: e.id, k: e.k });
+    if (b) rows.push({ t: e.t, title: e.title, pj: e.pj, m: e.m, type: b.type, why: b.why, id: e.id, k: e.k, key: e.id, res: resolveOf(e.id, e) });
   }
   for (const c of commandsList()) {
     const t = toMs(c.finishedAt) || toMs(c.createdAt) || 0;
-    if (c.status === 'failed' && t >= from) rows.push({ t, title: '업무지시: ' + c.text.split('\n')[0].slice(0, 40), pj: projectById(c.projectId), m: c.claimedBy || c.target || '', type: 'err', why: firstLineOf(c.result) || '실패', k: 'command' });
+    if (c.status === 'failed' && t >= from) rows.push({ t, title: '업무지시: ' + c.text.split('\n')[0].slice(0, 40), pj: projectById(c.projectId), m: c.claimedBy || c.target || '', type: 'err', why: firstLineOf(c.result) || '실패', k: 'command', key: 'cmd:' + c.id, res: resolveOf('cmd:' + c.id) });
   }
   rows.sort((a, b) => b.t - a.t);
   return rows;
 }
-const BLK_LABEL = { err: ['오류', 'b-err'], block: ['막힘', 'b-wait'], wait: ['내 답 필요', 'b-run'] };
+const BLK_LABEL = { err: ['오류', 'b-err'], block: ['막힘', 'b-wait'], wait: ['내 답 필요', 'b-run'], done: ['처리됨', 'b-ok'], doing: ['처리 중', 'b-run'] };
 function blkWhen(t) { const d = ymd(t) === ymd(Date.now()) ? '오늘' : ymd(t) === ymd(Date.now() - DAY) ? '어제' : fmtDateYmd(ymd(t)).replace(/\s*\(.+\)/, ''); return `${d} ${hm(t)}`; }
 function blockedTable(rows) {
   if (!rows.length) return '<div class="empty">막힌 곳이 없어요.</div>';
   return `<div class="card tbl-wrap"><table class="rt bt"><thead><tr><th>언제</th><th>작업</th><th>상태</th><th>막힌 내용</th></tr></thead><tbody>${rows.map((r) => {
-    const [lt, lc] = BLK_LABEL[r.type];
-    return `<tr${r.id ? ` class="click" data-act="log" data-id="${esc(r.id)}"` : ''}>
+    const rs = r.res && r.res.st;
+    const [lt, lc] = BLK_LABEL[rs || r.type];
+    const btn = !r.key ? '' : rs && !r.res.auto ? `<button class="btn sm ghost" data-act="res-clear" data-key="${esc(r.key)}">표시 지우기</button>` : rs === 'done' ? '' : `<button class="btn sm" data-act="res-done" data-key="${esc(r.key)}">처리됨으로 표시</button>`;
+    const note = r.res && r.res.note ? `<div class="res-note">${rs === 'done' ? '처리: ' : '진행: '}${esc(r.res.note)}</div>` : '';
+    return `<tr class="${r.id ? 'click' : ''}${rs === 'done' ? ' res-done' : ''}"${r.id ? ` data-act="log" data-id="${esc(r.id)}"` : ''}>
       <td class="when">${esc(blkWhen(r.t))}</td>
       <td class="job"><div class="nm">${esc(r.title)}</div><div class="small muted bt-meta">${esc(r.pj.name)}${r.m ? ' · ' + esc(machineLabel(r.m)) : ''}${r.k ? ' · ' + esc(KIND_LABEL[r.k] || '') : ''}</div></td>
-      <td class="st"><span class="badge ${lc}">${lt}</span></td>
-      <td class="why">${esc(r.why)}</td></tr>`;
+      <td class="st"><span class="badge ${lc}">${lt}</span>${rs ? `<div class="small muted was">원래 ${BLK_LABEL[r.type][0]}</div>` : ''}</td>
+      <td class="why">${esc(r.why)}${note}${btn ? `<div class="res-act">${btn}</div>` : ''}</td></tr>`;
   }).join('')}</tbody></table></div>`;
 }
 function viewBlocked() {
+  S.ui.blk.hideDone = !!S.ui.blk.hideDone;
   const B = S.ui.blk;
-  const rows = blockedRows(B.range, B.chat);
-  const n = (t) => rows.filter((r) => r.type === t).length;
-  let h = `<h1 class="page">막힌 곳</h1><p class="sub">오류로 끝났거나, 결과 보고에 '못 했다·로그인 필요·승인 대기'처럼 막힌 내용이 있는 작업만 모았어요. 줄을 누르면 전체 보고가 보여요.</p>`;
+  const all = blockedRows(B.range, B.chat);
+  const rows = B.hideDone ? openBlocked(all) : all;
+  const open = openBlocked(all);
+  const n = (t) => open.filter((r) => r.type === t && !(r.res && r.res.st === 'doing')).length;
+  const nDoing = all.filter((r) => r.res && r.res.st === 'doing').length;
+  const nDone = all.length - open.length;
+  let h = `<h1 class="page">막힌 곳</h1><p class="sub">오류로 끝났거나, 결과 보고에 '못 했다·로그인 필요·승인 대기'처럼 막힌 내용이 있는 작업만 모았어요. 줄을 누르면 전체 보고가 보여요. 다시 돌려서 해결된 것은 '처리됨'으로 표시돼요. 자주 도는 루틴이 다음 회차에 정상으로 돌았거나 멈춘 대화가 이어서 끝났으면 자동으로, 나머지는 '처리됨으로 표시'를 눌러요.</p>`;
   h += `<div class="blk-bar"><div class="seg">${[['today', '오늘'], ['1d', '24시간'], ['3d', '최근 3일']].map(([k, l]) => `<button data-act="blk-range" data-k="${k}" class="${B.range === k ? 'on' : ''}">${l}</button>`).join('')}</div>
     <label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-act="blk-chat" ${B.chat ? 'checked' : ''}>대화·텔레그램 답도 보기</label>
-    <span class="small muted" style="margin-left:auto">오류 ${n('err')} · 막힘 ${n('block')} · 내 답 필요 ${n('wait')}</span></div>`;
+    <label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-act="blk-hide" ${B.hideDone ? 'checked' : ''}>처리된 것 숨기기</label>
+    <span class="small muted" style="margin-left:auto">남은 것: 오류 ${n('err')} · 막힘 ${n('block')} · 내 답 필요 ${n('wait')}${nDoing ? ` · 처리 중 ${nDoing}` : ''} / 처리됨 ${nDone}</span></div>`;
   h += blockedTable(rows);
   return h;
 }
@@ -1424,6 +1478,15 @@ document.addEventListener('click', async (ev) => {
     if (act === 'close') closeModal();
     else if (act === 'log') modalLog(el.dataset.id);
     else if (act === 'blk-range') { S.ui.blk.range = el.dataset.k; render(); }
+    else if (act === 'res-done' || act === 'res-clear') {
+      ev.stopPropagation();
+      const key = el.dataset.key;
+      let note = '';
+      if (act === 'res-done') { note = prompt('어떻게 처리됐는지 짧게 적어 주세요 (비워도 돼요)', '') ; if (note === null) return; }
+      el.disabled = true;
+      await mutateResolved((it) => { if (act === 'res-done') it[key] = { st: 'done', note: note.trim() || '사용자가 처리됨으로 표시', at: new Date().toISOString(), by: 'dashboard' }; else delete it[key]; }, act === 'res-done' ? '막힌 곳 처리됨 표시' : '막힌 곳 처리 표시 지움');
+      toast(act === 'res-done' ? '처리됨으로 표시했어요' : '표시를 지웠어요'); render();
+    }
     else if (act === 'routine') { ev.preventDefault(); modalRoutine(el.dataset.key); }
     else if (act === 'routine-del') { ev.stopPropagation(); closeModal(); modalDelete([el.dataset.key]); }
     else if (act === 'routine-del-go') { el.disabled = true; const keys = el.dataset.keys.split(',').filter(Boolean); await sendDeletes(keys); closeModal(); toast(`삭제 요청을 보냈어요 (${keys.length}개). 15분 안에 처리돼요`); render(); }
@@ -1469,6 +1532,7 @@ document.addEventListener('change', async (ev) => {
     if (act === 'lf') { S.ui.logFilter[el.dataset.k] = el.value; if (el.dataset.k === 'pj') S.ui.logFilter._pre = route().a; render(); }
     else if (act === 'lfb') { S.ui.logFilter.bad = el.checked; render(); }
     else if (act === 'blk-chat') { S.ui.blk.chat = el.checked; render(); }
+    else if (act === 'blk-hide') { S.ui.blk.hideDone = el.checked; render(); }
     else if (act === 'lfs') { S.ui.logFilter.sub = el.checked; render(); }
     else if (act === 'calpj') { S.ui.calPj = el.value; render(); }
     else if (act === 'csel') { if (el.checked) S.ui.clean.sel.add(el.dataset.key); else S.ui.clean.sel.delete(el.dataset.key); render(); }
