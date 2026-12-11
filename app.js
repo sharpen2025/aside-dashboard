@@ -415,11 +415,15 @@ async function mutateLinks(fn, message) {
 
 // ---------- 루틴 삭제 요청 ----------
 const isOrderRoutine = (r) => String(r.name).includes(ORDER_KW);
-function pendingDeletes() {
+// 루틴에 걸린 처리 대기 중인 지시(삭제·옮기기·합치기·끄기). 걸린 루틴은 다시 고를 수 없게 한다.
+const OP_LABEL = { 'routine-delete': '삭제 대기', 'routine-move': '옮기기 대기', 'routine-import': '옮기는 중', 'routine-move-cleanup': '옮기는 중', 'routine-merge': '합치기 대기', 'routine-pause': '끄기 대기' };
+function pendingOps() {
   const map = new Map();
-  for (const c of commandsList()) if (c.kind === 'routine-delete' && (c.status === 'pending' || c.status === 'running')) for (const x of c.routines || []) map.set(x.m + ':' + x.id, c);
+  for (const c of commandsList()) if (OP_LABEL[c.kind] && (c.status === 'pending' || c.status === 'running')) for (const x of c.routines || []) { const k = (x.m || c.source || c.target) + ':' + x.id; if (!map.has(k)) map.set(k, c); }
   return map;
 }
+const pendingDeletes = pendingOps;
+const opBadge = (c, extra = '') => `<span class="badge b-wait ${extra}">${esc((c && OP_LABEL[c.kind]) || '처리 대기')}</span>`;
 const R_STATUS = (r) => (r.status === 'active' ? (r.next ? ['켜짐', 'b-ok'] : ['켜짐(예정 없음)', 'b-wait']) : r.status === 'paused' ? ['꺼짐', 'b-gray'] : r.status === 'completed' ? ['끝남(1회)', 'b-gray'] : [r.status, 'b-gray']);
 const rStatusBadge = (r) => { const [t, c] = R_STATUS(r); return `<span class="badge ${c}">${esc(t)}</span>`; };
 const isCleanCand = (r) => !isOrderRoutine(r) && (r.status === 'completed' || r.status === 'paused' || (r.status === 'active' && !r.next));
@@ -447,6 +451,217 @@ async function sendDeletes(keys) {
   }
   for (const k of keys) S.ui.clean.sel.delete(k);
 }
+
+// ---------- 겹치는·비슷한 루틴 찾기 ----------
+const DUP_STOP = new Set(['매일', '한', '번', '하루', '1개', '1회', '개', '자동', '게시', '예약', '다음', '날', '준비', '점검', '확인', '루틴', '및', '그날', '새', '매주', '매월', '말일', '3일치', '2일치', '1주일치', '오늘', '건', '세', '편', '3편', '유지', '항상', '읽기만', '중지', '합침', '대체됨', '다시', '켜지', '말', '것']);
+function normName(n) {
+  return String(n || '').toLowerCase()
+    .replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ').replace(/（[^）]*）/g, ' ')
+    .replace(/^\s*\d+(?:[_\s]\d+)?[_\s]+/, ' ')
+    .replace(/\d{1,2}[:/.-]\d{1,2}/g, ' ').replace(/[,·+→\-–|_/:()]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function nameToks(n, pj) {
+  const own = new Set([pj && pj.name, pj && pj.kw && pj.kw[0]].filter(Boolean).map((x) => String(x).toLowerCase()));
+  return new Set(normName(n).split(' ').filter((t) => t && !DUP_STOP.has(t) && !/^\d+$/.test(t) && !own.has(t)));
+}
+function bigr(s) { s = String(s || '').toLowerCase().replace(/\s+/g, ''); const o = new Set(); for (let i = 0; i < s.length - 1; i++) o.add(s.slice(i, i + 2)); return o; }
+function dice(a, b) { if (!a.size || !b.size) return 0; let n = 0; for (const x of a) if (b.has(x)) n++; return (2 * n) / (a.size + b.size); }
+function routineSim(a, b) {
+  const na = normName(a.name), nb = normName(b.name);
+  if (na && na === nb) return 1;
+  if (a.pv && a.pv.length > 60 && a.pv === b.pv) return 0.95;
+  const ta = nameToks(a.name, a.pj), tb = nameToks(b.name, b.pj);
+  let inter = 0; for (const t of ta) if (tb.has(t)) inter++;
+  const tok = inter / Math.max(1, Math.min(ta.size, tb.size));
+  let s = Math.max(dice(bigr([...ta].join('')), bigr([...tb].join(''))), tok * 0.85 * (inter >= 2 ? 1 : 0.6));
+  const la = linksOf(a).map((l) => l.url), lb = linksOf(b).map((l) => l.url);
+  if (la.length && lb.length && !la.some((u) => lb.includes(u))) s *= 0.6; // 서로 다른 계정에 올리는 루틴
+  return s;
+}
+const DUP_TYPE = {
+  dup: { t: '중복 실행 중', c: 'b-err', why: '이름이 같은 루틴이 모두 켜져 있어요. 같은 일을 두 번 할 수 있어요.' },
+  overlap: { t: '겹치는 작업', c: 'b-wait', why: '이름과 하는 일이 많이 겹쳐요. 하나만 남기거나 하나로 합칠 수 있어요.' },
+  similar: { t: '비슷한 루틴', c: 'b-gray', why: '비슷한 일을 하는 루틴이에요. 한 루틴으로 묶을 수 있는지 보세요.' },
+  copy: { t: '꺼진 복사본', c: 'b-gray', why: '켜진 루틴과 같은 일을 하던 꺼진 루틴이에요. 지워도 돼요.' },
+};
+function dupGroups() {
+  const rs = allRoutines().filter((r) => r.status !== 'completed' && !isOrderRoutine(r) && !/COUNT=/.test(r.rrule || ''));
+  const par = rs.map((_, i) => i);
+  const find = (i) => (par[i] === i ? i : (par[i] = find(par[i])));
+  const sims = [];
+  for (let i = 0; i < rs.length; i++) for (let j = i + 1; j < rs.length; j++) {
+    if (rs[i].pj.id !== rs[j].pj.id) continue;
+    if (rs[i].status !== 'active' && rs[j].status !== 'active') continue;
+    const s = routineSim(rs[i], rs[j]);
+    if (s >= 0.42) { sims.push([i, j, s]); par[find(i)] = find(j); }
+  }
+  const groups = new Map();
+  rs.forEach((r, i) => { const g = find(i); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(i); });
+  const out = [];
+  for (const idx of groups.values()) {
+    if (idx.length < 2) continue;
+    const set = new Set(idx);
+    const my = sims.filter(([i, j]) => set.has(i) && set.has(j));
+    const act = (i) => rs[i].status === 'active';
+    const maxAct = Math.max(0, ...my.filter(([i, j]) => act(i) && act(j)).map((x) => x[2]));
+    const maxAny = Math.max(0, ...my.map((x) => x[2]));
+    const members = idx.map((i) => rs[i]).sort((a, b) => (a.status === b.status ? a.name.localeCompare(b.name, 'ko') : a.status === 'active' ? -1 : 1));
+    let type = maxAct >= 1 ? 'dup' : maxAct >= 0.55 ? 'overlap' : maxAct >= 0.42 ? 'similar' : 'copy';
+    if (type === 'copy' && maxAny < 0.55) continue;
+    out.push({ type, members, score: maxAct || maxAny, pj: members[0].pj, key: members.map((r) => r.key).sort().join('|') });
+  }
+  const ord = { dup: 0, overlap: 1, similar: 2, copy: 3 };
+  return out.sort((a, b) => ord[a.type] - ord[b.type] || b.score - a.score);
+}
+
+// ---------- 루틴 옮기기·합치기·하나만 남기기 ----------
+const findR = (k) => allRoutines().find((r) => r.key === k);
+const otherMachines = (m) => MACHINES.map((x) => x.id).filter((id) => id !== m && S.status[id]);
+const agentVer = (m) => (S.status[m] && S.status[m].version) || '0';
+const verOk = (m) => { const [a, b] = agentVer(m).split('.').map(Number); return a > 1 || (a === 1 && (b || 0) >= 1); };
+const AGENT_URL = 'https://raw.githubusercontent.com/sharpen2025/aside-dashboard/main/agent/dash.mjs';
+const pendingUpdate = (m) => commandsList().find((c) => c.kind === 'agent-update' && c.target === m && (c.status === 'pending' || c.status === 'running'));
+function updateText(m) {
+  return `[수집기 업데이트] 업무 관제실 수집기(dash.mjs)를 최신본으로 바꿔 주세요. 루틴 옮기기·합치기에 필요해요(사용자가 업무 관제실에서 보냄).\n`
+    + `1) dash.mjs가 있는 폴더(${machineLabel(m)} 업무지시함 확인 루틴이 쓰는 폴더)에서 dash.mjs 를 dash.mjs.prev 로 복사해 두어요.\n`
+    + `2) ${AGENT_URL} 를 dash.mjs.new 로 받아 node --check 로 문법을 확인한 뒤 dash.mjs 로 바꿔요. config.json과 token 은 건드리지 않아요.\n`
+    + `3) node dash.mjs check 와 node dash.mjs collect 로 확인하고, 결과에 바뀜 버전(1.1.0 이상)을 적어요. 이번 회차의 나머지 지시는 다음 회차에 새 버전으로 처리해요.`;
+}
+async function sendUpdate(m) { if (pendingUpdate(m)) return; await createCommand({ projectId: 'ops', target: m, text: updateText(m), extra: { kind: 'agent-update' } }); }
+function verWarn(ms) {
+  const old = [...new Set(ms)].filter((m) => !verOk(m));
+  if (!old.length) return '';
+  return `<div class="notice">${old.map((m) => `${esc(machineLabel(m))} 수집기가 옛 버전(${esc(agentVer(m))})이에요.`).join(' ')} 옮기기·합치기는 1.1.0부터 돼요. ${old.map((m) => pendingUpdate(m) ? `<span class="badge b-wait">${esc(machineLabel(m))} 업데이트 지시 대기 중</span>` : `<button class="btn sm" data-act="agent-update" data-m="${esc(m)}">${esc(machineLabel(m))} 업데이트 지시 보내기</button>`).join(' ')}</div>`;
+}
+function routineRowsMini(rs, extra) {
+  return `<div class="card list" style="max-height:300px;overflow:auto">${rs.map((r) => `<div class="item"><div class="main"><div class="ttl">${esc(r.name)}</div><div class="desc">${rStatusBadge(r)} ${pjBadge(r.pj)} ${mtag(r.m)} ${extra ? extra(r) : ''}</div></div></div>`).join('')}</div>`;
+}
+function pickable(keys) {
+  const pend = pendingOps();
+  return keys.map(findR).filter((r) => r && !isOrderRoutine(r) && !pend.has(r.key));
+}
+
+function moveText(list, src, dst) {
+  return `[루틴 옮기기] 사용자가 업무 관제실에서 확인창을 거쳐 보낸 요청이에요. 아래 루틴을 이 컴퓨터(${machineLabel(src)})에서 ${machineLabel(dst)}(으)로 옮겨 주세요.\n`
+    + list.map((r) => `- ${r.name} (ID ${r.id})`).join('\n')
+    + `\n\n처리 순서 (dash.mjs가 있는 폴더에서)\n`
+    + `1) node dash.mjs export-move <이 지시 ID> 를 실행해요. 루틴마다 설정·지시문·루틴 기억을 moved_routines/ 에 백업하고, ${machineLabel(dst)}에 '루틴 받기' 지시와 이 컴퓨터에 '마무리' 지시를 만들어요. dash.mjs가 export-move 를 모르면 먼저 ${AGENT_URL} 최신본으로 바꾸고(config.json·token은 그대로) 다시 실행해요.\n`
+    + `2) 같은 일이 두 번 돌지 않게 위 루틴을 이 컴퓨터에서 꺼요(일시정지, 삭제 아님). 지금 도는 회차가 있으면 그 회차는 그대로 두어요. routine_update 도구가 없으면 notify_parent로 부모 세션에 루틴 ID 목록과 이 지시 ID를 넘겨 끄기를 맡기고, 부모가 끈 것을 확인한 뒤 dash.mjs finish 로 끝내요.\n`
+    + `3) 이 지시가 끝나야 ${machineLabel(dst)}가 '루틴 받기'를 시작해요. 결과에 백업 경로와 만들어진 두 지시 ID를 적어요.`;
+}
+function modalMove(keys) {
+  const rs = pickable(keys);
+  if (!rs.length) return toast('옮길 수 있는 루틴이 없어요 (이미 처리 대기 중이거나 업무지시함 루틴이에요)', true);
+  const bad = rs.filter((r) => !otherMachines(r.m).length);
+  if (bad.length) return toast('옮길 수 있는 다른 컴퓨터가 아직 연결돼 있지 않아요', true);
+  const need = rs.flatMap((r) => [r.m, otherMachines(r.m)[0]]);
+  const w = verWarn(need);
+  openModal(`<h3>루틴 ${rs.length}개 다른 컴퓨터로 옮기기</h3>
+    ${routineRowsMini(rs, (r) => `<b class="small">→ ${esc(machineLabel(otherMachines(r.m)[0]))}</b>`)}
+    <div class="notice info">순서: ① 원래 컴퓨터가 루틴 설정·지시문·기억을 백업하고 루틴을 꺼요 → ② 옮길 컴퓨터가 같은 이름·시간으로 새로 만들어요(파일 경로는 그 컴퓨터에 맞게) → ③ 다 만들어지면 원래 루틴을 지워요. 실패하면 원래 루틴을 다시 켜요. 단계마다 업무지시함 확인(15분마다) 때 처리돼서 보통 30분~1시간 걸려요.</div>
+    <div class="notice">옮긴 컴퓨터의 브라우저가 글을 올릴 사이트(인스타·네이버 등)에 로그인돼 있어야 해요. 작업 폴더나 로그인이 없으면 루틴을 꺼 둔 채로 만들고 '확인 필요'로 알려 줘요.</div>${w}
+    <div class="foot"><button class="btn" data-act="close">취소</button><button class="btn pri" data-act="move-go" data-keys="${esc(rs.map((r) => r.key).join(','))}" ${w ? 'disabled' : ''}>${rs.length}개 옮기기 요청 보내기</button></div>`);
+}
+async function sendMoves(keys) {
+  const rs = keys.map(findR).filter(Boolean);
+  const byM = new Map();
+  for (const r of rs) { if (!byM.has(r.m)) byM.set(r.m, []); byM.get(r.m).push(r); }
+  for (const [m, list] of byM) {
+    const to = otherMachines(m)[0];
+    const pjs = [...new Set(list.map((r) => r.pj.id))];
+    await createCommand({ projectId: pjs.length === 1 ? pjs[0] : 'ops', target: m, text: moveText(list, m, to), extra: { kind: 'routine-move', to, routines: list.map((r) => ({ id: r.id, name: r.name, m })) } });
+  }
+  for (const k of keys) S.ui.clean.sel.delete(k);
+}
+
+function mergeText(list, m, name) {
+  return `[루틴 합치기] 사용자가 업무 관제실에서 확인창을 거쳐 보낸 요청이에요. 이 컴퓨터(${machineLabel(m)})의 아래 루틴 ${list.length}개를 한 루틴으로 합쳐 주세요.\n`
+    + list.map((r) => `- ${r.name} (ID ${r.id}, ${describeRule(r.rrule)}, ${r.status === 'active' ? '켜짐' : '꺼짐'})`).join('\n')
+    + `\n새 루틴 이름: ${name || '(비어 있음: 하는 일이 보이게 알맞게 지어요)'}\n\n처리 순서 (dash.mjs가 있는 폴더에서)\n`
+    + `1) 루틴마다 node dash.mjs spec <루틴ID> 를 merged_routines/<이 지시 ID>/<루틴ID>.json 에 백업하고, 지시문·루틴 기억·지시문이 읽는 지시 파일을 끝까지 읽어요.\n`
+    + `2) 하나의 지시문으로 합쳐요. 원래 루틴들의 규칙(게시 계정, 공용 잠금 파일, 게시 전 확인, 금지 표현, 보고 방식)은 하나도 빼지 않아요. 원래 돌던 시각은 모두 유지하고(주기를 합친 rrule), 회차마다 그 시각에 맞는 일만 하게 나눠 적어요. 두 루틴이 같은 일을 겁쳐 하던 부분은 한 번만 하게 정리해요.\n`
+    + `3) 합친 지시문을 merged_routines/<이 지시 ID>/prompt.md 에 저장하고 새 루틴을 만든 뒤, 원래 루틴들은 꺼요(일시정지, 삭제 아님. 대시보드 '정리 후보'에 남아 사용자가 나중에 지워요). 새 루틴의 모델·권한은 원래 루틴 중 높은 쪽을 따라요. routine_update 도구가 없으면 notify_parent로 부모 세션에 이 지시 ID와 prompt.md 경로를 넘겨 맡기고, 부모가 확인한 뒤 dash.mjs finish 로 끝내요.\n`
+    + `4) 루틴 기억은 합쳐서 새 루틴 기억(memory/routines/<새ID>/MEMORY.md)으로 적어요.\n`
+    + `5) 합치면 위험하거나(같은 시각에 다른 계정 로그인이 필요한 경우 등) 합칠 이유가 없으면 만들지 말고 결과에 '확인 필요: 이유'를 적어요.\n`
+    + `결과에 새 루틴 이름·ID, 꺼 둔 원래 루틴, 합친 지시문 경로를 적어요.`;
+}
+function modalMerge(keys) {
+  const rs = pickable(keys);
+  if (rs.length < 2) return toast('합치려면 루틴을 2개 이상 골라 주세요 (처리 대기 중인 루틴은 빼요)', true);
+  const ms = [...new Set(rs.map((r) => r.m))];
+  if (ms.length > 1) {
+    return openModal(`<h3>두 컴퓨터에 나뉘어 있어요</h3>${routineRowsMini(rs)}
+      <div class="notice">합치기는 같은 컴퓨터의 루틴끼리만 돼요. 같은 일을 하는 루틴이면 '하나만 남기기'로 나머지를 끄거나, 먼저 한쪽으로 옮긴 뒤 합치세요.</div>
+      <div class="foot"><button class="btn" data-act="close">닫기</button><button class="btn" data-act="keep-open" data-keys="${esc(rs.map((r) => r.key).join(','))}">하나만 남기기</button></div>`);
+  }
+  const w = verWarn(ms);
+  openModal(`<h3>루틴 ${rs.length}개 하나로 합치기</h3>${routineRowsMini(rs, (r) => `<span class="small muted">${esc(describeRule(r.rrule))}</span>`)}
+    <label class="f" style="display:block;margin-top:12px">새 루틴 이름 (선택)<input class="in" name="mergeName" placeholder="비워 두면 하는 일이 보이게 지어요"></label>
+    <div class="notice info">${esc(machineLabel(ms[0]))}의 업무지시함 확인 때 지시문을 하나로 합친 새 루틴을 만들어요. 원래 돌던 시각은 모두 유지하고, 원래 루틴은 지우지 않고 꺼 둬요. 새 루틴이 잘 도는 걸 보고 '정리 후보'에서 지우면 돼요.</div>${w}
+    <div class="foot"><button class="btn" data-act="close">취소</button><button class="btn pri" data-act="merge-go" data-keys="${esc(rs.map((r) => r.key).join(','))}" ${w ? 'disabled' : ''}>합치기 요청 보내기</button></div>`);
+}
+async function sendMerge(keys, name) {
+  const rs = keys.map(findR).filter(Boolean);
+  const m = rs[0].m;
+  const pjs = [...new Set(rs.map((r) => r.pj.id))];
+  await createCommand({ projectId: pjs.length === 1 ? pjs[0] : 'ops', target: m, text: mergeText(rs, m, name), extra: { kind: 'routine-merge', name: name || '', routines: rs.map((r) => ({ id: r.id, name: r.name, m })) } });
+  for (const k of keys) S.ui.clean.sel.delete(k);
+}
+
+function pauseText(list, m, keep) {
+  return `[루틴 끄기] 사용자가 업무 관제실의 '하나만 남기기'로 확인창을 거쳐 보낸 요청이에요. 같은 일을 하는 루틴 중 '${keep.name}'(${machineLabel(keep.m)})만 남기고, 이 컴퓨터(${machineLabel(m)})의 아래 루틴을 꺼 주세요(일시정지, 삭제 아님).\n`
+    + list.map((r) => `- ${r.name} (ID ${r.id})`).join('\n')
+    + `\n\n지금 도는 회차가 있으면 그 회차는 그대로 두어요. routine_update 도구가 없으면 notify_parent로 부모 세션에 루틴 ID 목록과 이 지시 ID를 넘겨 맡기고, 부모가 확인한 뒤 dash.mjs finish 로 끝내요. 목록에 없는 루틴은 건드리지 않아요.`;
+}
+function modalKeep(keys) {
+  const all = keys.map(findR).filter(Boolean);
+  const pend = pendingOps();
+  if (all.length < 2) return toast('루틴을 2개 이상 골라 주세요', true);
+  const best = all.slice().sort((a, b) => (b.status === 'active') - (a.status === 'active') || ((b.last && b.last.st === 'ok') - (a.last && a.last.st === 'ok')) || (b.runs7 - a.runs7))[0];
+  openModal(`<h3>하나만 남기기</h3><p class="small muted" style="margin:0 0 8px">남길 루틴 하나를 고르세요. 나머지는 아래에서 고른 대로 처리해요.</p>
+    <div class="card list keep-list">${all.map((r) => `<label class="item ${pend.has(r.key) ? 'locked' : ''}"><input type="radio" name="keep" value="${esc(r.key)}" ${r.key === best.key ? 'checked' : ''}><div class="main"><div class="ttl">${esc(r.name)}</div><div class="desc">${pend.has(r.key) ? opBadge(pend.get(r.key)) + ' ' : ''}${rStatusBadge(r)} ${mtag(r.m)} <span class="small muted">${esc(describeRule(r.rrule))} · ${r.last ? '마지막 실행 ' + esc(fmtAgo(r.last.end || r.last.start)) : '실행 기록 없음'} · 7일 ${r.runs7}회</span></div></div></label>`).join('')}</div>
+    <label class="f" style="display:block;margin-top:12px">나머지는<select class="in" name="keepMode"><option value="pause">끄기 (나중에 다시 켤 수 있음)</option><option value="delete">삭제 (설정은 백업해 둠)</option></select></label>
+    <div class="notice info">각 루틴이 있는 컴퓨터의 업무지시함 확인(15분마다) 때 처리돼요. 이미 꺼진 루틴은 '끄기'를 고르면 그대로 둬요.</div>
+    <div class="foot"><button class="btn" data-act="close">취소</button><button class="btn pri" data-act="keep-go" data-keys="${esc(all.map((r) => r.key).join(','))}">보내기</button></div>`);
+}
+async function sendKeep(keys, keepKey, mode) {
+  const pend = pendingOps();
+  const keep = findR(keepKey);
+  const rest = keys.filter((k) => k !== keepKey).map(findR).filter((r) => r && !isOrderRoutine(r) && !pend.has(r.key) && (mode === 'delete' || r.status === 'active'));
+  if (!rest.length) return 0;
+  if (mode === 'delete') { await sendDeletes(rest.map((r) => r.key)); return rest.length; }
+  const byM = new Map();
+  for (const r of rest) { if (!byM.has(r.m)) byM.set(r.m, []); byM.get(r.m).push(r); }
+  for (const [m, list] of byM) {
+    await createCommand({ projectId: keep.pj.id, target: m, text: pauseText(list, m, keep), extra: { kind: 'routine-pause', keep: { id: keep.id, m: keep.m }, routines: list.map((r) => ({ id: r.id, name: r.name, m })) } });
+  }
+  return rest.length;
+}
+function dupCard(g) {
+  const T = DUP_TYPE[g.type];
+  const pend = pendingOps();
+  const keys = g.members.map((r) => r.key);
+  const free = g.members.filter((r) => !pend.has(r.key) && !isOrderRoutine(r));
+  const act = free.filter((r) => r.status === 'active');
+  const off = free.filter((r) => r.status !== 'active');
+  const oneM = new Set(free.map((r) => r.m)).size === 1;
+  const btns = [];
+  if (g.type !== 'copy' && free.length >= 2) btns.push(`<button class="btn sm pri" data-act="keep-open" data-keys="${esc(keys.join(','))}">하나만 남기기</button>`);
+  if (g.type !== 'copy' && act.length >= 2 && oneM) btns.push(`<button class="btn sm" data-act="merge-open" data-keys="${esc(act.map((r) => r.key).join(','))}">하나로 합치기</button>`);
+  if (off.length) btns.push(`<button class="btn sm danger" data-act="dup-del-off" data-keys="${esc(off.map((r) => r.key).join(','))}">꺼진 ${off.length}개 삭제</button>`);
+  return `<div class="card dupg dup-${g.type}"><div class="dupg-h"><span class="badge ${T.c}">${T.t}</span>${pjBadge(g.pj)}<span class="small muted">${esc(T.why)}</span></div>
+    <div class="list">${g.members.map((r) => `<div class="item"><div class="main"><div class="ttl"><a href="#" data-act="routine" data-key="${esc(r.key)}">${esc(r.name)}</a></div><div class="desc">${pend.has(r.key) ? opBadge(pend.get(r.key)) + ' ' : ''}${rStatusBadge(r)} ${mtag(r.m)} <span class="small muted">${esc(describeRule(r.rrule))} · ${r.last ? '마지막 실행 ' + esc(fmtAgo(r.last.end || r.last.start)) : '실행 기록 없음'}</span></div>${linkChips(r)}</div></div>`).join('')}</div>
+    ${btns.length ? `<div class="dupg-f">${btns.join('')}</div>` : ''}</div>`;
+}
+function viewDup() {
+  const gs = dupGroups();
+  const cnt = (t) => gs.filter((g) => g.type === t).length;
+  let h = `<p class="hint" style="margin:-4px 0 12px">이름·하는 일·게시 계정을 비교해 같은 프로젝트 안에서 겹치는 루틴을 묶었어요. 한 번만 도는 루틴과 업무지시함 루틴은 빼요. 자동으로 찾은 것이라 틀릴 수 있으니 보고 골라 주세요.</p>`;
+  h += `<div class="chips" style="margin-bottom:12px">${Object.entries(DUP_TYPE).map(([k, v]) => `<span class="badge ${v.c}">${v.t} ${cnt(k)}</span>`).join(' ')}</div>`;
+  if (!gs.length) return h + '<div class="empty">겹치거나 비슷한 루틴을 찾지 못했어요</div>';
+  return h + gs.map(dupCard).join('');
+}
+
 function upcoming(from, to, pjId) {
   const out = [];
   for (const r of allRoutines()) {
@@ -659,6 +874,8 @@ function viewHome() {
   const blk24 = blockedRows('1d', false);
 
   let h = `<h1 class="page">${esc(fmtDate(now))}</h1><p class="sub">맥미니와 맥북의 자동 작업을 한곳에서 봐요. 20초마다 새로 불러와요.</p>`;
+  const dgH = dupGroups().filter((g) => g.type === 'dup' || g.type === 'overlap');
+  if (dgH.length) h += `<div class="notice"><b>같은 일을 하는 루틴이 두 개 이상 켜져 있어요 (${dgH.length}건)</b>: ${dgH.slice(0, 3).map((g) => esc(g.members.filter((r) => r.status === 'active').map((r) => `${r.name.replace(/\s*\(.*$/, '')} (${machineLabel(r.m)})`).join(' / '))).join(', ')}${dgH.length > 3 ? ' …' : ''} <a href="#/routines/dup" style="margin-left:6px;font-weight:700">겹침 정리하기 ›</a></div>`;
   h += `<div class="grid g6 stats">
     <a class="card stat ${running.length ? 't-run' : ''}" href="#/home"><div class="k">지금 실행 중</div><div class="v">${running.length}<small>건${subs.length ? ` · 하위 ${subs.length}` : ''}</small></div></a>
     <div class="card stat ${waiting.length ? 't-wait' : ''}"><div class="k">내 확인 필요</div><div class="v">${waiting.length}<small>건</small></div></div>
@@ -861,14 +1078,17 @@ function orderItem(c) {
   const who = c.claimedLabel ? ` · ${esc(c.claimedLabel)}에서 처리` : '';
   const when = c.runAt ? `예약 ${esc(fmtWhen(toMs(c.runAt)))}` : `보냄 ${esc(fmtAgo(toMs(c.createdAt)))}`;
   let eta = '';
-  if (c.status === 'pending') {
+  if (c.status === 'pending' && c.after) {
+    const prev = commandsList().find((x) => x.id === c.after);
+    eta = `<div class="small muted" style="margin-top:6px">앞 단계(${esc(c.after)}${prev ? ', ' + esc((CMD_LABEL[prev.status] || [prev.status])[0]) : ''})가 끝나면 처리돼요</div>`;
+  } else if (c.status === 'pending') {
     const ms = c.target && c.target !== 'any' ? [c.target] : MACHINES.map((m) => m.id);
     const checks = ms.map((m) => ({ m, r: orderChecker(m) })).filter((x) => x.r);
     if (!checks.length) { const paused = ms.some((m) => orderCheckerAny(m)); eta = `<div class="notice" style="margin:8px 0 0">${esc(ms.map(machineLabel).join('·'))}의 업무지시함 확인 자동 작업이 ${paused ? '꺼져 있어서 아직 가져가지 못해요. Aside에서 그 자동 작업을 켜면 바로 처리돼요.' : '아직 없어요. 설정 화면을 봐 주세요.'}</div>`; }
     else { const nx = checks.map((x) => x.r.next).filter(Boolean).sort((a, b) => a - b)[0]; if (nx) eta = `<div class="small muted" style="margin-top:6px">다음 확인 ${esc(fmtWhen(Math.max(nx, toMs(c.runAt) || 0)))}</div>`; }
   }
   return `<div class="order"><div class="top">${cmdBadge(c.status)} ${pjBadge(p)} <span class="mtag">${esc(tgt)}</span><span class="when">${when}${who}</span></div>
-    <div class="txt">${esc(c.text)}</div>${eta}
+    <div class="txt">${esc(c.text.length > 1500 ? c.text.slice(0, 700) + `\n… (길어서 줄임, 전체 ${c.text.length.toLocaleString()}자${c.kind === 'routine-import' ? ': 루틴 지시문·기억 포함' : ''})` : c.text)}</div>${eta}
     ${c.result ? `<div class="res ${c.status === 'failed' ? 'fail' : ''}">${esc(c.result)}</div>` : ''}
     ${c.status === 'pending' ? `<div style="margin-top:8px;display:flex;gap:6px"><button class="btn sm danger" data-act="order-cancel" data-id="${esc(c.id)}">취소</button></div>` : ''}
     ${c.status === 'failed' || c.status === 'cancelled' ? `<div style="margin-top:8px"><button class="btn sm" data-act="order-retry" data-id="${esc(c.id)}">다시 보내기</button></div>` : ''}
@@ -1040,28 +1260,40 @@ function viewSettings() {
 
 function viewRoutines() {
   const C = S.ui.clean;
+  const ra = route().a;
+  if (ra && ['cand', 'on', 'all', 'dup'].includes(ra)) C.f = ra;
   const all = allRoutines();
-  const pend = pendingDeletes();
+  const pend = pendingOps();
   const cand = all.filter(isCleanCand);
+  const dg = dupGroups();
+  const dgBad = dg.filter((g) => g.type === 'dup' || g.type === 'overlap').length;
+  let h = `<h1 class="page">루틴 정리</h1><p class="sub">루틴을 골라 지우거나, 다른 컴퓨터로 옮기거나, 하나로 합쳐요. 요청은 그 루틴이 있는 컴퓨터의 업무지시함 확인(15분마다) 때 처리돼요.</p>`;
+  h += `<div class="chips" style="margin-bottom:12px">
+    <button class="chip ${C.f === 'cand' ? 'on' : ''}" data-act="cf" data-v="cand">정리 후보 ${cand.length}</button>
+    <button class="chip ${C.f === 'dup' ? 'on' : ''}" data-act="cf" data-v="dup">겹침·비슷 ${dg.length}${dgBad ? ` <span class="cnt err">${dgBad}</span>` : ''}</button>
+    <button class="chip ${C.f === 'on' ? 'on' : ''}" data-act="cf" data-v="on">켜진 루틴 ${all.filter((r) => r.status === 'active').length}</button>
+    <button class="chip ${C.f === 'all' ? 'on' : ''}" data-act="cf" data-v="all">전체 ${all.length}</button></div>`;
+  if (pend.size) {
+    const byK = {};
+    for (const c of pend.values()) byK[OP_LABEL[c.kind]] = (byK[OP_LABEL[c.kind]] || 0) + 1;
+    h += `<div class="notice info">처리 기다리는 루틴: ${Object.entries(byK).map(([k, v]) => `${esc(k)} ${v}개`).join(', ')}. 다음 업무지시함 확인 때 처리돼요. 마음이 바뀌면 업무지시 탭에서 '대기' 상태인 지시를 취소하면 돼요.</div>`;
+  }
+  if (C.f === 'dup') return h + viewDup();
   const pool = C.f === 'cand' ? cand : C.f === 'on' ? all.filter((r) => r.status === 'active') : all;
   const rs = pool.slice().sort((a, b) => (a.m.localeCompare(b.m)) || (a.status === b.status ? a.name.localeCompare(b.name, 'ko') : a.status === 'active' ? 1 : -1));
   for (const k of [...C.sel]) if (!all.some((r) => r.key === k) || pend.has(k)) C.sel.delete(k);
   const selectable = rs.filter((r) => !isOrderRoutine(r) && !pend.has(r.key));
   const allOn = selectable.length && selectable.every((r) => C.sel.has(r.key));
   const n = C.sel.size;
-  let h = `<h1 class="page">루틴 정리</h1><p class="sub">필요 없는 루틴을 골라 한꺼번에 지워요. 삭제 요청은 그 루틴이 있는 컴퓨터의 업무지시함 확인(15분마다) 때 처리돼요.</p>`;
-  h += `<div class="chips" style="margin-bottom:12px">
-    <button class="chip ${C.f === 'cand' ? 'on' : ''}" data-act="cf" data-v="cand">정리 후보 ${cand.length}</button>
-    <button class="chip ${C.f === 'on' ? 'on' : ''}" data-act="cf" data-v="on">켜진 루틴 ${all.filter((r) => r.status === 'active').length}</button>
-    <button class="chip ${C.f === 'all' ? 'on' : ''}" data-act="cf" data-v="all">전체 ${all.length}</button></div>`;
+  const selMs = new Set([...C.sel].map((k) => k.split(':')[0]));
   if (C.f === 'cand') h += `<p class="hint" style="margin:-4px 0 10px">정리 후보: 한 번 돌고 끝난 루틴, 꺼 둔 루틴, 켜져 있지만 다음 실행이 없는 루틴</p>`;
-  if (pend.size) h += `<div class="notice info">삭제 대기 ${pend.size}개: 다음 업무지시함 확인 때 지워져요. 마음이 바뀌면 업무지시 탭에서 그 지시를 취소하면 돼요.</div>`;
-  h += `<div class="clean-bar card"><label class="small" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-act="csel-all" ${allOn ? 'checked' : ''} ${selectable.length ? '' : 'disabled'}>보이는 것 모두 선택</label><span class="small muted">${n}개 선택</span><button class="btn pri del" data-act="csel-del" ${n ? '' : 'disabled'}>선택한 ${n}개 삭제</button></div>`;
+  h += `<div class="clean-bar card"><label class="small" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-act="csel-all" ${allOn ? 'checked' : ''} ${selectable.length ? '' : 'disabled'}>보이는 것 모두 선택</label><span class="small muted">${n}개 선택</span>
+    <span class="cb-btns"><button class="btn" data-act="csel-move" ${n ? '' : 'disabled'} title="맥미니 ↔ 맥북">다른 컴퓨터로 옮기기</button><button class="btn" data-act="csel-merge" ${n >= 2 && selMs.size === 1 ? '' : 'disabled'} title="${n >= 2 && selMs.size > 1 ? '같은 컴퓨터의 루틴끼리만 합칠 수 있어요' : '2개 이상 고르세요'}">하나로 합치기</button><button class="btn pri del" data-act="csel-del" ${n ? '' : 'disabled'}>삭제</button></span></div>`;
   if (!rs.length) return h + '<div class="empty">해당하는 루틴이 없어요</div>';
   h += `<div class="card list clean-list">${rs.map((r) => {
     const locked = isOrderRoutine(r) || pend.has(r.key);
     const last = r.last ? `마지막 실행 ${fmtAgo(r.last.end || r.last.start)}` : '실행 기록 없음';
-    return `<label class="item ${locked ? 'locked' : ''}"><input type="checkbox" data-act="csel" data-key="${esc(r.key)}" ${C.sel.has(r.key) ? 'checked' : ''} ${locked ? 'disabled' : ''}><div class="main"><div class="ttl">${esc(r.name)}</div><div class="desc">${pend.has(r.key) ? '<span class="badge b-wait">삭제 대기</span> ' : ''}${rStatusBadge(r)} ${pjBadge(r.pj)} ${mtag(r.m)} <span class="small muted">${esc(describeRule(r.rrule))} · ${esc(last)} · 7일 ${r.runs7}회</span>${isOrderRoutine(r) ? ' <span class="small muted">(업무지시함 루틴은 여기서 못 지워요)</span>' : ''}</div>${linkChips(r)}</div><button type="button" class="btn sm" data-act="routine" data-key="${esc(r.key)}">보기</button></label>`;
+    return `<label class="item ${locked ? 'locked' : ''}"><input type="checkbox" data-act="csel" data-key="${esc(r.key)}" ${C.sel.has(r.key) ? 'checked' : ''} ${locked ? 'disabled' : ''}><div class="main"><div class="ttl">${esc(r.name)}</div><div class="desc">${pend.has(r.key) ? opBadge(pend.get(r.key)) + ' ' : ''}${rStatusBadge(r)} ${pjBadge(r.pj)} ${mtag(r.m)} <span class="small muted">${esc(describeRule(r.rrule))} · ${esc(last)} · 7일 ${r.runs7}회</span>${isOrderRoutine(r) ? ' <span class="small muted">(업무지시함 루틴은 여기서 못 바꿔요)</span>' : ''}</div>${linkChips(r)}</div><button type="button" class="btn sm" data-act="routine" data-key="${esc(r.key)}">보기</button></label>`;
   }).join('')}</div>`;
   return h;
 }
@@ -1130,7 +1362,7 @@ function modalRoutine(key) {
       <form class="form links-form" data-form="links" data-id="${esc(r.id)}"><div class="row" style="gap:6px;align-items:center"><input class="in" name="links" value="${esc(linkSpecs(r).join(', '))}" placeholder="@인스타아이디, blog:블로그아이디" style="flex:1 1 200px;padding:7px 10px"><button class="btn sm" type="submit">저장</button></div><span class="hint">인스타는 @아이디, 네이버 블로그는 blog:아이디, 그 밖의 블로그는 https://주소. 쉼표로 여러 개.</span></form></dd></dl>
     ${r.last ? `<div class="sec"><h2 style="font-size:15px">최근 결과</h2>${stBadge(r.last.st)}<span class="muted small">${esc(fmtAgo(r.last.end || r.last.start))}</span></div><div class="pre">${esc(r.last.sum || '(요약 없음)')}</div>` : ''}
     ${logs.length ? `<div class="sec"><h2 style="font-size:15px">지난 실행</h2></div><div class="card list">${logs.map(logItem).join('')}</div>` : ''}
-    <div class="foot">${pendingDeletes().has(r.key) ? '<span class="badge b-wait l">삭제 대기 중</span>' : isOrderRoutine(r) ? '' : `<button class="btn danger l" data-act="routine-del" data-key="${esc(r.key)}">이 루틴 삭제</button>`}<button class="btn" data-act="order-about" data-key="${esc(r.key)}">이 루틴에 대해 업무지시</button><button class="btn pri" data-act="close">닫기</button></div>`, true);
+    <div class="foot">${pendingOps().has(r.key) ? opBadge(pendingOps().get(r.key), 'l') : isOrderRoutine(r) ? '' : `<button class="btn danger l" data-act="routine-del" data-key="${esc(r.key)}">이 루틴 삭제</button>${otherMachines(r.m).length ? `<button class="btn" data-act="routine-move" data-key="${esc(r.key)}">${esc(machineLabel(otherMachines(r.m)[0]))}(으)로 옮기기</button>` : ''}`}<button class="btn" data-act="order-about" data-key="${esc(r.key)}">이 루틴에 대해 업무지시</button><button class="btn pri" data-act="close">닫기</button></div>`, true);
 }
 function modalLog(id) {
   const e = allLogs().find((x) => x.id === id);
@@ -1195,8 +1427,18 @@ document.addEventListener('click', async (ev) => {
     else if (act === 'routine') { ev.preventDefault(); modalRoutine(el.dataset.key); }
     else if (act === 'routine-del') { ev.stopPropagation(); closeModal(); modalDelete([el.dataset.key]); }
     else if (act === 'routine-del-go') { el.disabled = true; const keys = el.dataset.keys.split(',').filter(Boolean); await sendDeletes(keys); closeModal(); toast(`삭제 요청을 보냈어요 (${keys.length}개). 15분 안에 처리돼요`); render(); }
-    else if (act === 'cf') { S.ui.clean.f = el.dataset.v; render(); }
+    else if (act === 'cf') { S.ui.clean.f = el.dataset.v; if (location.hash !== `#/routines/${el.dataset.v}`) location.hash = `#/routines/${el.dataset.v}`; else render(); }
     else if (act === 'csel-del') { modalDelete([...S.ui.clean.sel]); }
+    else if (act === 'csel-move') { modalMove([...S.ui.clean.sel]); }
+    else if (act === 'csel-merge') { modalMerge([...S.ui.clean.sel]); }
+    else if (act === 'routine-move') { ev.stopPropagation(); closeModal(); modalMove([el.dataset.key]); }
+    else if (act === 'merge-open') { modalMerge(el.dataset.keys.split(',')); }
+    else if (act === 'keep-open') { closeModal(); modalKeep(el.dataset.keys.split(',')); }
+    else if (act === 'dup-del-off') { modalDelete(el.dataset.keys.split(',')); }
+    else if (act === 'agent-update') { el.disabled = true; await sendUpdate(el.dataset.m); toast(`${machineLabel(el.dataset.m)}에 수집기 업데이트 지시를 보냈어요. 15분 안에 처리돼요`); closeModal(); render(); }
+    else if (act === 'move-go') { el.disabled = true; const keys = el.dataset.keys.split(',').filter(Boolean); await sendMoves(keys); closeModal(); toast(`옮기기 요청을 보냈어요 (${keys.length}개). 단계별로 업무지시 탭에서 볼 수 있어요`); render(); }
+    else if (act === 'merge-go') { el.disabled = true; const keys = el.dataset.keys.split(',').filter(Boolean); const nm = (($('#modal input[name=mergeName]') || {}).value || '').trim(); await sendMerge(keys, nm); closeModal(); toast('합치기 요청을 보냈어요. 15분 안에 처리돼요'); render(); }
+    else if (act === 'keep-go') { const keys = el.dataset.keys.split(',').filter(Boolean); const kp = $('#modal input[name=keep]:checked'); if (!kp) return toast('남길 루틴을 골라 주세요', true); const mode = $('#modal select[name=keepMode]').value; el.disabled = true; const n = await sendKeep(keys, kp.value, mode); closeModal(); toast(n ? `${n}개 ${mode === 'delete' ? '삭제' : '끄기'} 요청을 보냈어요` : '처리할 루틴이 없어요 (나머지는 이미 꺼져 있거나 대기 중)'); render(); }
     else if (act === 'order-new') modalOrder(el.dataset.pj);
     else if (act === 'order-about') { const r = allRoutines().find((x) => x.key === el.dataset.key); closeModal(); modalOrder(r.pj.id, `'${r.name}' 루틴 관련: `); }
     else if (act === 'tpl') { const ta = el.closest('form').querySelector('textarea[name=text]'); ta.value = el.dataset.t; ta.focus(); }
