@@ -24,7 +24,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = process.env.ADASH_CONFIG || path.join(HERE, 'config.json');
 const STATE_PATH = path.join(HERE, 'state.json');
@@ -454,6 +454,9 @@ async function runCollect(args) {
     if (Date.now() - st0.mtimeMs < 5 * 60e3) { if (!quiet) console.log("다른 수집이 진행 중이라 이번엔 건너뜀"); return; }
   } catch {}
   fs.writeFileSync(lockPath, String(process.pid));
+  // 2026-12-18: GitHub 연결이 느려도 80초 안에 끝냄(업무지시함 루틴의 명령 제한 120초 안에 due까지 돌도록). 잠금도 풀고 나감.
+  const deadline = setTimeout(() => { try { fs.unlinkSync(lockPath); } catch {} console.log('수집 시간 초과(80초), 이번 회차는 건너뜀'); process.exit(0); }, 80e3);
+  deadline.unref();
   try {
     // 2026-12-11: 기기마다 올리는 때를 어긋나게(맥미니 0~10초, 그 밖 기기 30~40초) 해서 같은 순간 커밋이 겹치지 않게.
     if (quiet) await sleep(((cfg.machine === 'mini' ? 0 : 30) + Math.random() * 10) * 1000);
